@@ -208,7 +208,7 @@ fn default_base_url(provider: &str) -> &'static str {
 
 fn default_model(provider: &str) -> &'static str {
     match provider {
-        "gemini" => "gemini-2.5-flash",
+        "gemini" => "gemini-3.8-flash",
         "openai" => "gpt-4o-mini",
         "claude" => "claude-sonnet-4-20250514",
         "grok" => "grok-3-mini",
