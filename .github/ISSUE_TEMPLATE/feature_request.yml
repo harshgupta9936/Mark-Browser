@@ -1,0 +1,27 @@
+name: Feature Request
+description: Suggest an idea or improvement for Mark Browser
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: Have an idea to make Mark Browser better? Share it below!
+  - type: textarea
+    id: summary
+    attributes:
+      label: Problem or Motivation
+      description: What problem does this solve, or what workflow would it improve?
+    validations:
+      required: true
+  - type: textarea
+    id: solution
+    attributes:
+      label: Proposed Solution
+      description: Describe how you'd like this feature to work.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives or Extra Context
+      description: Optional screenshots, mockups, or similar features in other browsers.

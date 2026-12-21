@@ -1,8 +1,16 @@
 {
   "name": "mark-browser",
   "version": "1.0.0",
-  "description": "Mark: AI-Native Chromium Browser built with Rust, Floating Omnibar, and Cross-Tab Synthesis",
+  "description": "Mark Browser: AI-native desktop browser for Windows built with Rust (WebView2) and React",
   "type": "module",
+  "homepage": "https://github.com/harshgupta9936/Mark-Browser",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/harshgupta9936/Mark-Browser.git"
+  },
+  "bugs": {
+    "url": "https://github.com/harshgupta9936/Mark-Browser/issues"
+  },
   "scripts": {
     "dev:vite": "vite",
     "dev": "concurrently -k \"vite\" \"cargo run --manifest-path src-rust/Cargo.toml\"",
@@ -21,7 +29,7 @@
     "arc",
     "chat-with-tabs"
   ],
-  "author": "",
+  "author": "Harsh Gupta",
   "license": "MIT",
   "dependencies": {
     "clsx": "^2.1.1",
