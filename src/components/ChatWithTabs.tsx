@@ -1,10 +1,19 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Tab, ChatMessage, AppSettings } from '../types/browser';
 import { AIService } from '../services/aiService';
+import {
+  AI_CONFIG_UPDATED_EVENT,
+  DEFAULT_AI_CONFIG,
+  getActiveModel,
+  getProviderPreset,
+  isProviderReady,
+  loadAiConfig,
+} from '../services/aiProviders';
+import { AiConfig } from '../types/browser';
 import { EXTRACT_PAGE_CONTENT_SCRIPT } from '../services/tabExtractor';
 import { 
   Sparkles, X, Send, Bot, User, Layers, ExternalLink, 
-  Trash2, Loader2
+  Trash2, Loader2, Settings
 } from 'lucide-react';
 
 function renderInlineMarkdown(text: string, onOpenUrl?: (url: string) => void): React.ReactNode[] {
@@ -105,6 +114,7 @@ interface ChatWithTabsProps {
   tabs: Tab[];
   onSelectTab: (tabId: string) => void;
   onOpenUrl?: (url: string) => void;
+  onOpenAiSettings?: () => void;
   settings: AppSettings;
   initialPrompt?: string;
   onPromptConsumed?: () => void;
@@ -116,6 +126,7 @@ export const ChatWithTabs: React.FC<ChatWithTabsProps> = ({
   tabs,
   onSelectTab,
   onOpenUrl,
+  onOpenAiSettings,
   settings,
   initialPrompt,
   onPromptConsumed
@@ -131,7 +142,30 @@ export const ChatWithTabs: React.FC<ChatWithTabsProps> = ({
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [selectedTabIds, setSelectedTabIds] = useState<Set<string>>(new Set(tabs.map(t => t.id)));
+  const [aiConfig, setAiConfig] = useState<AiConfig>(DEFAULT_AI_CONFIG);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    let active = true;
+    const refresh = () => {
+      loadAiConfig().then((cfg) => {
+        if (active) setAiConfig(cfg);
+      });
+    };
+    refresh();
+    const onUpdated = (e: Event) => {
+      const detail = (e as CustomEvent<AiConfig>).detail;
+      if (detail && active) setAiConfig(detail);
+      else refresh();
+    };
+    window.addEventListener(AI_CONFIG_UPDATED_EVENT, onUpdated);
+    window.addEventListener('focus', refresh);
+    return () => {
+      active = false;
+      window.removeEventListener(AI_CONFIG_UPDATED_EVENT, onUpdated);
+      window.removeEventListener('focus', refresh);
+    };
+  }, [isOpen]);
 
   // Keep all tabs selected by default when tabs list changes
   useEffect(() => {
@@ -201,11 +235,14 @@ export const ChatWithTabs: React.FC<ChatWithTabsProps> = ({
         return t;
       });
 
+      const latestConfig = await loadAiConfig();
+      setAiConfig(latestConfig);
       const result = await AIService.chatWithTabs(
         textToSend,
         activeTabsForContext,
         messages,
-        settings
+        settings,
+        latestConfig
       );
 
       const assistantMessage: ChatMessage = {
@@ -251,6 +288,15 @@ export const ChatWithTabs: React.FC<ChatWithTabsProps> = ({
         </div>
 
         <div className="flex items-center space-x-1">
+          {onOpenAiSettings && (
+            <button
+              onClick={onOpenAiSettings}
+              className="p-1.5 text-slate-400 hover:text-purple-200 hover:bg-white/[0.06] rounded-md transition-colors cursor-pointer"
+              title="AI Provider & API Key Settings"
+            >
+              <Settings className="h-3.5 w-3.5" />
+            </button>
+          )}
           <button
             onClick={() => setMessages([messages[0]])}
             className="p-1.5 text-slate-400 hover:text-slate-200 hover:bg-white/[0.06] rounded-md transition-colors"
@@ -267,6 +313,43 @@ export const ChatWithTabs: React.FC<ChatWithTabsProps> = ({
           </button>
         </div>
       </div>
+
+      {/* Active Provider Bar */}
+      {(() => {
+        const preset = getProviderPreset(aiConfig.provider);
+        const ready = isProviderReady(aiConfig, preset.id);
+        const model = getActiveModel(aiConfig, preset.id);
+        return (
+          <button
+            type="button"
+            onClick={() => onOpenAiSettings?.()}
+            className="w-full px-3 py-1.5 border-b border-white/[0.06] bg-white/[0.02] hover:bg-white/[0.05] flex items-center justify-between text-[10.5px] transition-colors cursor-pointer"
+            title="Click to configure AI provider, API key, or model"
+          >
+            <span className="flex items-center space-x-1.5 min-w-0">
+              <span
+                className={`w-1.5 h-1.5 rounded-full shrink-0 ${
+                  preset.id === 'demo'
+                    ? 'bg-slate-400'
+                    : ready
+                    ? 'bg-emerald-400'
+                    : 'bg-amber-400'
+                }`}
+              />
+              <span className="text-slate-300 font-medium truncate">
+                {preset.id === 'demo'
+                  ? 'Local Mode (no API key)'
+                  : ready
+                  ? `${preset.shortName} · ${model}`
+                  : `${preset.shortName} · Add API key`}
+              </span>
+            </span>
+            <span className="text-indigo-400 shrink-0 ml-2">
+              {ready ? 'Change' : 'Configure'}
+            </span>
+          </button>
+        );
+      })()}
 
       {/* Tabs Filter Bar */}
       <div className="px-3 py-2 border-b border-white/[0.06] bg-black/20">

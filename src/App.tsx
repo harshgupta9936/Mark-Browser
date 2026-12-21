@@ -1712,6 +1712,7 @@ export const App: React.FC = () => {
               tabs={tabs}
               onSelectTab={handleSelectTab}
               onOpenUrl={(url) => handleNewTab(url)}
+              onOpenAiSettings={() => openOrSwitchInternalTab('mark://settings?section=ai', 'Settings')}
               settings={settings}
               initialPrompt={activePromptForChat}
               onPromptConsumed={() => setActivePromptForChat('')}

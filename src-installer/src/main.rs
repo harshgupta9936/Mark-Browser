@@ -134,7 +134,7 @@ fn main() {
     let dir = install_dir();
     if !silent {
         let prompt = format!(
-            "Install Mark Browser 1.0.0 on this PC?\n\nInstall location:\n{}\n\nThis will create Desktop & Start Menu shortcuts and register Mark Browser in Windows Apps.",
+            "Install Mark Browser 1.1.0 on this PC?\n\nInstall location:\n{}\n\nThis will create Desktop & Start Menu shortcuts and register Mark Browser in Windows Apps.",
             dir.display()
         );
         if msg_box("Mark Browser Setup", &prompt, MB_OKCANCEL | MB_ICONINFORMATION) != IDOK {
@@ -178,7 +178,7 @@ foreach ($folder in @([Environment]::GetFolderPath('Desktop'), [Environment]::Ge
 $uninstKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\MarkBrowser'
 New-Item -Path $uninstKey -Force | Out-Null
 New-ItemProperty -Path $uninstKey -Name 'DisplayName' -Value 'Mark Browser' -PropertyType String -Force | Out-Null
-New-ItemProperty -Path $uninstKey -Name 'DisplayVersion' -Value '1.0.0' -PropertyType String -Force | Out-Null
+New-ItemProperty -Path $uninstKey -Name 'DisplayVersion' -Value '1.1.0' -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstKey -Name 'Publisher' -Value 'Mark Browser' -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstKey -Name 'InstallLocation' -Value $dir -PropertyType String -Force | Out-Null
 New-ItemProperty -Path $uninstKey -Name 'DisplayIcon' -Value $ico -PropertyType String -Force | Out-Null

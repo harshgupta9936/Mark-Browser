@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { AppSettings, HistoryItem, ExtensionItem, BrowserPrefs, UpdateCheckResult, AllSitePrefsData } from '../types/browser';
 import { ClearBrowsingDataModal } from './ClearBrowsingDataModal';
+import { AiSettingsSection } from './AiSettingsSection';
 import {
   HOMESCREEN_THEMES,
   HomescreenPrefs,
@@ -36,7 +37,7 @@ import {
   resolveHomescreenColors
 } from '../utils/homescreenThemes';
 
-export type SettingsSection = 'appearance' | 'shields' | 'passwords' | 'search' | 'history' | 'downloads' | 'extensions' | 'startup' | 'about';
+export type SettingsSection = 'appearance' | 'ai' | 'shields' | 'passwords' | 'search' | 'history' | 'downloads' | 'extensions' | 'startup' | 'about';
 
 interface FullSettingsProps {
   initialSection?: SettingsSection;
@@ -305,7 +306,7 @@ export const FullSettings: React.FC<FullSettingsProps> = ({
     } catch (e: any) {
       setUpdateResult({
         status: 'error',
-        currentVersion: '1.0.0',
+        currentVersion: '1.1.0',
         error: e?.message || 'Update check failed',
       });
     } finally {
@@ -496,6 +497,7 @@ export const FullSettings: React.FC<FullSettingsProps> = ({
         <aside className="w-64 border-r border-white/[0.08] bg-[#121017] p-3 space-y-1 shrink-0 overflow-y-auto">
           {[
             { id: 'appearance', label: 'Appearance & Homescreen', icon: Palette },
+            { id: 'ai', label: 'AI & Talk with Tabs', icon: Sparkles },
             { id: 'shields', label: 'Shields & Ad Protection', icon: Shield },
             { id: 'passwords', label: 'Passwords & Site Data', icon: KeyRound },
             { id: 'search', label: 'Search engine', icon: Search },
@@ -526,6 +528,15 @@ export const FullSettings: React.FC<FullSettingsProps> = ({
 
         {/* Content Area */}
         <main className="flex-1 overflow-y-auto bg-[#0d0c11] p-8 max-w-4xl custom-scrollbar">
+          {/* AI & TALK WITH TABS */}
+          {activeSection === 'ai' && (
+            <AiSettingsSection
+              settings={settings}
+              onUpdateSettings={onUpdateSettings}
+              onOpenUrl={onNavigateToUrl}
+            />
+          )}
+
           {/* -1. APPEARANCE & HOMESCREEN CUSTOMIZATION */}
           {activeSection === 'appearance' && (
             <div className="space-y-6 animate-in fade-in duration-150">
@@ -1922,7 +1933,7 @@ export const FullSettings: React.FC<FullSettingsProps> = ({
                   </div>
                   <div>
                     <h3 className="text-base font-bold text-white">Mark Browser</h3>
-                    <p className="text-xs text-stone-400 mt-0.5">Version 1.0.0 (Official Build) (64-bit)</p>
+                    <p className="text-xs text-stone-400 mt-0.5">Version 1.1.0 (Official Build) (64-bit)</p>
                     <div className="flex items-center space-x-1.5 text-xs mt-1">
                       {updateResult?.status === 'update_available' ? (
                         <span className="text-amber-300 font-medium">

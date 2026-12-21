@@ -240,6 +240,7 @@ const SingleTabItem: React.FC<{
             const s = m?.[1]?.toLowerCase();
             if (
               s === 'appearance' ||
+              s === 'ai' ||
               s === 'shields' ||
               s === 'search' ||
               s === 'history' ||

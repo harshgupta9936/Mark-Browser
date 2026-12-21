@@ -61,8 +61,56 @@ export interface ChatMessage {
 
 export type OmnibarMode = 'all' | 'navigate' | 'ai' | 'chat-tabs';
 
+export type AiProviderId =
+  | 'demo'
+  | 'gemini'
+  | 'openai'
+  | 'claude'
+  | 'grok'
+  | 'deepseek'
+  | 'groq'
+  | 'mistral'
+  | 'perplexity'
+  | 'openrouter'
+  | 'together'
+  | 'cohere'
+  | 'ollama'
+  | 'lmstudio'
+  | 'custom';
+
+export interface AiConfig {
+  provider: AiProviderId;
+  apiKeys: Record<string, string>;
+  models: Record<string, string>;
+  baseUrls: Record<string, string>;
+  maxCharsPerTab: number;
+  temperature: number;
+  systemPrompt: string;
+}
+
+export interface AiChatRequestPayload {
+  provider: string;
+  kind?: string;
+  apiKey?: string;
+  baseUrl?: string;
+  model?: string;
+  systemPrompt?: string;
+  messages: Array<{ role: 'user' | 'assistant'; content: string }>;
+  temperature?: number;
+  maxTokens?: number;
+}
+
+export interface AiChatResult {
+  ok: boolean;
+  content?: string;
+  error?: string;
+  provider?: string;
+  model?: string;
+  latencyMs?: number;
+}
+
 export interface AppSettings {
-  aiProvider: 'gemini' | 'openai' | 'claude' | 'ollama' | 'demo';
+  aiProvider: AiProviderId;
   geminiApiKey: string;
   openaiApiKey: string;
   claudeApiKey: string;
@@ -329,6 +377,11 @@ declare global {
       } | null>;
       saveSessionTabs?: (tabs: Tab[], activeTabId?: string | null) => void;
       dismissCrashRecovery?: () => void;
+
+      // Native AI Proxy & Secure Local Config
+      getAiConfig?: () => Promise<AiConfig | null>;
+      saveAiConfig?: (config: AiConfig) => Promise<boolean>;
+      aiChat?: (payload: AiChatRequestPayload) => Promise<AiChatResult>;
     };
     electronAPI?: Window['markAPI'];
   }

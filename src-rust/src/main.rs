@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+mod ai;
 mod downloads;
 mod extensions;
 mod platform;
@@ -241,6 +242,10 @@ enum UserEvent {
     ClearAllSitePermissions,
     CheckForUpdates { repo: String },
     UpdateCheckFinished(serde_json::Value),
+    GetAiConfig,
+    SaveAiConfig { config: serde_json::Value },
+    AiChatRequest { request_id: String, payload: serde_json::Value },
+    AiChatFinished { request_id: String, result: serde_json::Value },
     Log(String),
 }
 
@@ -359,6 +364,10 @@ struct IpcMessage {
     host: Option<String>,
     #[serde(default)]
     repo: Option<String>,
+    #[serde(default)]
+    config: Option<serde_json::Value>,
+    #[serde(default)]
+    payload: Option<serde_json::Value>,
 }
 
 fn get_mime_type(path: &Path) -> &'static str {
@@ -553,7 +562,7 @@ fn parse_semver(v: &str) -> (u32, u32, u32) {
 }
 
 fn check_github_release(repo: &str) -> serde_json::Value {
-    const CURRENT: &str = "1.0.0";
+    const CURRENT: &str = "1.1.0";
     let trimmed = repo.trim().trim_matches('/');
     let normalized = trimmed
         .strip_prefix("https://github.com/")
@@ -573,7 +582,7 @@ fn check_github_release(repo: &str) -> serde_json::Value {
         .build();
     match agent
         .get(&api_url)
-        .set("User-Agent", "MarkBrowser/1.0.0")
+        .set("User-Agent", "MarkBrowser/1.1.0")
         .set("Accept", "application/vnd.github+json")
         .call()
     {
@@ -1377,6 +1386,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         repo: msg.repo.unwrap_or_default(),
                     });
                 }
+                "GetAiConfig" => {
+                    let _ = ipc_proxy.send_event(UserEvent::GetAiConfig);
+                }
+                "SaveAiConfig" => {
+                    if let Some(config) = msg.config {
+                        let _ = ipc_proxy.send_event(UserEvent::SaveAiConfig { config });
+                    }
+                }
+                "AiChatRequest" => {
+                    let request_id = msg.request_id.unwrap_or_default();
+                    let payload = msg.payload.unwrap_or(serde_json::Value::Null);
+                    let _ = ipc_proxy.send_event(UserEvent::AiChatRequest { request_id, payload });
+                }
                 "ControlMedia" => {
                     let tab_id = msg.tab_id.unwrap_or_default();
                     let script = msg.script.unwrap_or_default();
@@ -1991,13 +2013,54 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     window.ipc.postMessage(JSON.stringify({ action: 'CheckForUpdates', repo: String(repo || '') }));
                     setTimeout(() => {
                         const idx = api.__updateResolvers.indexOf(resolve);
-                        if (idx !== -1) { api.__updateResolvers.splice(idx, 1); resolve({ status: 'error', currentVersion: '1.0.0', error: 'Update check timed out' }); }
+                        if (idx !== -1) { api.__updateResolvers.splice(idx, 1); resolve({ status: 'error', currentVersion: '1.1.0', error: 'Update check timed out' }); }
                     }, 12000);
                 }),
                 __onUpdateCheckResult: (res) => {
                     while (api.__updateResolvers.length > 0) {
                         const r = api.__updateResolvers.shift();
                         try { r(res); } catch {}
+                    }
+                },
+                __aiConfigResolvers: [],
+                __aiChatPending: new Map(),
+                __aiReqCounter: 0,
+                getAiConfig: () => new Promise((resolve) => {
+                    api.__aiConfigResolvers.push(resolve);
+                    window.ipc.postMessage(JSON.stringify({ action: 'GetAiConfig' }));
+                    setTimeout(() => {
+                        const idx = api.__aiConfigResolvers.indexOf(resolve);
+                        if (idx !== -1) {
+                            api.__aiConfigResolvers.splice(idx, 1);
+                            resolve(null);
+                        }
+                    }, 5000);
+                }),
+                saveAiConfig: (config) => {
+                    window.ipc.postMessage(JSON.stringify({ action: 'SaveAiConfig', config }));
+                    return Promise.resolve(true);
+                },
+                __onAiConfig: (cfg) => {
+                    while (api.__aiConfigResolvers.length > 0) {
+                        const r = api.__aiConfigResolvers.shift();
+                        try { r(cfg); } catch {}
+                    }
+                },
+                aiChat: (payload) => new Promise((resolve) => {
+                    const requestId = `ai-${Date.now()}-${++api.__aiReqCounter}`;
+                    const timer = setTimeout(() => {
+                        api.__aiChatPending.delete(requestId);
+                        resolve({ ok: false, error: 'AI request timed out after 100 seconds.' });
+                    }, 100000);
+                    api.__aiChatPending.set(requestId, { resolve, timer });
+                    window.ipc.postMessage(JSON.stringify({ action: 'AiChatRequest', requestId, payload }));
+                }),
+                __onAiChatResult: (requestId, res) => {
+                    const entry = api.__aiChatPending.get(requestId);
+                    if (entry) {
+                        clearTimeout(entry.timer);
+                        api.__aiChatPending.delete(requestId);
+                        try { entry.resolve(res); } catch {}
                     }
                 },
                 __tabSleepListeners: new Set(),
@@ -6522,6 +6585,48 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         );
                         let _ = ui_webview.evaluate_script(&js);
                     }
+                }
+                UserEvent::GetAiConfig => {
+                    let cfg = ai::load_config();
+                    if let Ok(json) = serde_json::to_string(&cfg) {
+                        let js = format!(
+                            "if (window.markAPI && window.markAPI.__onAiConfig) {{ window.markAPI.__onAiConfig({}); }}",
+                            json
+                        );
+                        let _ = ui_webview.evaluate_script(&js);
+                    }
+                }
+                UserEvent::SaveAiConfig { config } => {
+                    match ai::save_config(config) {
+                        Ok(cfg) => {
+                            if let Ok(json) = serde_json::to_string(&cfg) {
+                                let js = format!(
+                                    "if (window.markAPI && window.markAPI.__onAiConfig) {{ window.markAPI.__onAiConfig({}); }}",
+                                    json
+                                );
+                                let _ = ui_webview.evaluate_script(&js);
+                            }
+                        }
+                        Err(e) => {
+                            eprintln!("[Mark AI] {}", e);
+                        }
+                    }
+                }
+                UserEvent::AiChatRequest { request_id, payload } => {
+                    let proxy_ai = proxy.clone();
+                    std::thread::spawn(move || {
+                        let result = ai::execute_chat(payload);
+                        let _ = proxy_ai.send_event(UserEvent::AiChatFinished { request_id, result });
+                    });
+                }
+                UserEvent::AiChatFinished { request_id, result } => {
+                    let id_json = serde_json::to_string(&request_id).unwrap_or_else(|_| "\"\"".to_string());
+                    let res_json = serde_json::to_string(&result).unwrap_or_else(|_| "{\"ok\":false,\"error\":\"Serialization error\"}".to_string());
+                    let js = format!(
+                        "if (window.markAPI && window.markAPI.__onAiChatResult) {{ window.markAPI.__onAiChatResult({}, {}); }}",
+                        id_json, res_json
+                    );
+                    let _ = ui_webview.evaluate_script(&js);
                 }
                 UserEvent::ControlMedia { tab_id, script } => {
                     if let Some(wv) = tab_webviews.get(&tab_id) {
