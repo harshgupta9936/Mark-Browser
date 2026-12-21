@@ -1,0 +1,195 @@
+@import "tailwindcss";
+
+.app-drag-region {
+  -webkit-app-region: drag;
+}
+
+.app-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Minimal auto-hiding overlay scrollbars (no arrow buttons, transparent track, visible only while scrolling/hovering) */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+  background: transparent;
+}
+
+::-webkit-scrollbar-button {
+  display: none;
+  width: 0;
+  height: 0;
+}
+
+::-webkit-scrollbar-track,
+::-webkit-scrollbar-track-piece,
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: transparent;
+  border: 2px solid transparent;
+  border-radius: 9999px;
+  background-clip: content-box;
+  min-height: 32px;
+}
+
+html.mark-scrolling ::-webkit-scrollbar-thumb,
+html.mark-scrollbar-hover ::-webkit-scrollbar-thumb {
+  background-color: rgba(160, 160, 175, 0.35);
+}
+
+::-webkit-scrollbar-thumb:hover,
+::-webkit-scrollbar-thumb:active {
+  background-color: rgba(180, 180, 195, 0.65);
+}
+
+/* Liquid Glass & Frost Effects */
+.glass-panel {
+  background: rgba(18, 20, 29, 0.75);
+  backdrop-filter: blur(28px) saturate(190%);
+  -webkit-backdrop-filter: blur(28px) saturate(190%);
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.glass-dropdown {
+  background: rgba(15, 17, 24, 0.92);
+  backdrop-filter: blur(32px) saturate(200%);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 20px 48px -12px rgba(0, 0, 0, 0.75), 0 0 0 1px rgba(255, 255, 255, 0.05);
+}
+
+.glass-pill {
+  background: rgba(255, 255, 255, 0.06);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  transition: all 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.glass-pill:hover {
+  background: rgba(255, 255, 255, 0.1);
+  border-color: rgba(255, 255, 255, 0.18);
+}
+
+/* Subtle glow */
+.ai-glow {
+  box-shadow: 0 0 35px -5px rgba(124, 58, 237, 0.25), 0 0 15px -3px rgba(59, 130, 246, 0.25);
+}
+
+.omnibar-glow {
+  box-shadow: 0 24px 70px -15px rgba(0, 0, 0, 0.8), 0 0 40px -10px rgba(99, 102, 241, 0.2);
+}
+
+/* PDF TextLayer styling for Chrome-like selection and search highlights */
+.textLayer {
+  color-scheme: only light;
+  position: absolute;
+  text-align: initial;
+  inset: 0;
+  overflow: clip;
+  opacity: 1;
+  line-height: 1;
+  letter-spacing: normal;
+  word-spacing: normal;
+  -webkit-text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  caret-color: #000;
+  z-index: 10;
+  user-select: text;
+  -webkit-user-select: text;
+  pointer-events: auto;
+
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor, 1) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.textLayer :is(span, br) {
+  color: transparent;
+  position: absolute;
+  white-space: pre;
+  cursor: text;
+  transform-origin: 0% 0%;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.textLayer > :not(.markedContent),
+.textLayer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor, 1) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x)) scale(var(--min-font-size-inv, 1));
+}
+
+.textLayer .markedContent {
+  display: contents;
+}
+
+.textLayer span[role="img"] {
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+
+/* Chrome-like blue selection highlight */
+.textLayer ::selection {
+  background: rgba(0, 102, 255, 0.35) !important;
+  color: transparent !important;
+}
+
+/* Automatic Search Highlighting: Bright yellow for matches, vivid orange for active match */
+.pdf-search-match {
+  background-color: rgba(255, 235, 59, 0.75) !important;
+  color: transparent !important;
+  border-radius: 2px;
+  box-shadow: 0 0 0 1px rgba(234, 179, 8, 0.9);
+  cursor: text;
+}
+
+.pdf-search-match.pdf-search-active {
+  background-color: rgba(255, 111, 0, 0.9) !important;
+  box-shadow: 0 0 0 2px #ea580c !important;
+}
+
+/* PDF Hyperlinks & Interactive Annotations Layer */
+.annotationLayer {
+  position: absolute;
+  top: 0;
+  left: 0;
+  pointer-events: auto;
+  z-index: 15;
+}
+
+.pdf-hyperlink {
+  position: absolute;
+  background-color: transparent;
+  border-radius: 2px;
+  cursor: pointer;
+  pointer-events: auto;
+  transition: background-color 0.15s ease, outline 0.15s ease;
+}
+
+.pdf-hyperlink:hover {
+  background-color: rgba(59, 130, 246, 0.18);
+  outline: 1.5px solid rgba(59, 130, 246, 0.5);
+}
+
+/* Print Stylesheet: Ensures clean, pristine PDF document output */
+@media print {
+  html, body {
+    background: #ffffff !important;
+    color: #000000 !important;
+    margin: 0 !important;
+    padding: 0 !important;
+  }
+
+  /* Hide entire browser UI, chrome, sidebar, and buttons */
+  nav, aside, header, .sidebar, .top-bar, .dia-dropdown, button, .toolbar, input, .textLayer, .annotationLayer {
+    display: none !important;
+  }
+}
+
