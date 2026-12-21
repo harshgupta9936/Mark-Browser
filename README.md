@@ -53,7 +53,6 @@ Mark Browser/
 ├── src-rust/            # Native Rust desktop shell (wry, tao, webview2-com, adblock)
 ├── src-installer/       # Windows setup installer (embeds release payload)
 ├── scripts/             # Dev launcher and Windows packaging scripts
-├── public/              # Static icons and assets
 ├── package.json         # Frontend scripts and dependencies
 └── vite.config.ts       # Vite configuration
 ```
