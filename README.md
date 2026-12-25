@@ -45,6 +45,43 @@ Always grab the newest version from **[Releases (Latest)](https://github.com/har
 
 ---
 
+## Screenshots
+
+<p align="center">
+  <img src="docs/screenshots/homepage.png" alt="Mark Browser Home Page" width="900" />
+  <br />
+  <sub><em>Clean New Tab home page with Midnight Obsidian glow and Quick-Launch shortcuts</em></sub>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/pdf-studio.jpg" alt="PDF Studio with Talk with Tabs" />
+      <br />
+      <sub><strong>PDF Studio &amp; Full-Text Reading</strong> — built-in viewer with live Q&amp;A</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/downloads.png" alt="Resumable Downloads Manager" />
+      <br />
+      <sub><strong>Resumable Downloads</strong> — 2-decimal progress, ETA &amp; one-click Resume</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/settings-appearance.png" alt="Appearance and Homescreen Themes" />
+      <br />
+      <sub><strong>Appearance &amp; Themes</strong> — 10 curated palettes &amp; custom colors</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/screenshots/settings-ai.png" alt="AI and Talk with Tabs Settings" />
+      <br />
+      <sub><strong>AI Provider Settings</strong> — connect 15 cloud or local LLM providers</sub>
+    </td>
+  </tr>
+</table>
+
+---
+
 ## Features
 
 1. **Fast & Lightweight Native Shell**  
