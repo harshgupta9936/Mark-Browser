@@ -1,6 +1,12 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { Tab, ChatMessage, AppSettings } from '../types/browser';
-import { AIService } from '../services/aiService';
+import { AIService, shouldUseTabContext } from '../services/aiService';
+import {
+  extractPdfTextFromUrl,
+  getCachedPdfText,
+  isLikelyUuidOrNoiseTitle,
+  isPdfUrlOrTab,
+} from '../services/pdfTextCache';
 import {
   AI_CONFIG_UPDATED_EVENT,
   DEFAULT_AI_CONFIG,
@@ -13,7 +19,7 @@ import { AiConfig } from '../types/browser';
 import { EXTRACT_PAGE_CONTENT_SCRIPT } from '../services/tabExtractor';
 import { 
   Sparkles, X, Send, Bot, User, Layers, ExternalLink, 
-  Trash2, Loader2, Settings
+  Trash2, Loader2, Settings, Zap, FileText
 } from 'lucide-react';
 
 function renderInlineMarkdown(text: string, onOpenUrl?: (url: string) => void): React.ReactNode[] {
@@ -131,19 +137,23 @@ export const ChatWithTabs: React.FC<ChatWithTabsProps> = ({
   initialPrompt,
   onPromptConsumed
 }) => {
-  const [messages, setMessages] = useState<ChatMessage[]>([
+  const [messages, setMessages] = useState<Array<ChatMessage & { usedTabContext?: boolean; queryText?: string }>>([
     {
       id: 'welcome',
       role: 'assistant',
-      content: `Hello! I'm **Mark**, your AI browsing partner. I have read and indexed your **${tabs.length} open tab${tabs.length > 1 ? 's' : ''}**.\n\nAsk me to compare them, find key differences, synthesize arguments, or summarize specific topics across all of them!`,
+      content: `Hello! I'm **Mark**, your AI browsing partner. Ask me about your open tabs & PDFs — or ask any general question for a fast reply!`,
       timestamp: Date.now()
     }
   ]);
   const [input, setInput] = useState('');
   const [isLoading, setIsLoading] = useState(false);
+  const [loadingLabel, setLoadingLabel] = useState('Thinking...');
+  const [contextMode, setContextMode] = useState<'auto' | 'tabs' | 'off'>('auto');
   const [selectedTabIds, setSelectedTabIds] = useState<Set<string>>(new Set(tabs.map(t => t.id)));
   const [aiConfig, setAiConfig] = useState<AiConfig>(DEFAULT_AI_CONFIG);
   const messagesEndRef = useRef<HTMLDivElement>(null);
+  const webTabCacheRef = useRef<Map<string, { url: string; title: string; text: string; updatedAt: number }>>(new Map());
+  const WEB_CACHE_TTL_MS = 3 * 60 * 1000;
 
   useEffect(() => {
     let active = true;
@@ -194,7 +204,7 @@ export const ChatWithTabs: React.FC<ChatWithTabsProps> = ({
     setSelectedTabIds(next);
   };
 
-  const handleSend = async (queryText?: string) => {
+  const handleSend = async (queryText?: string, forceUseTabs?: boolean) => {
     const textToSend = queryText || input;
     if (!textToSend.trim() || isLoading) return;
 
@@ -211,29 +221,104 @@ export const ChatWithTabs: React.FC<ChatWithTabsProps> = ({
 
     try {
       const selectedTabs = tabs.filter(t => selectedTabIds.has(t.id));
-      const webTabIds = selectedTabs
-        .filter((t) => t.url && !t.url.startsWith('about:') && !t.url.startsWith('mark:') && !t.isAtHomePage)
-        .map((t) => t.id);
 
-      let extractedMap: Record<string, { title?: string; url?: string; text?: string }> = {};
-      if (webTabIds.length > 0 && window.markAPI?.extractTabsText) {
-        try {
-          extractedMap = await window.markAPI.extractTabsText(webTabIds, EXTRACT_PAGE_CONTENT_SCRIPT);
-        } catch {}
-      }
-
-      const activeTabsForContext = selectedTabs.map((t) => {
-        const ext = extractedMap[t.id];
-        if (ext && typeof ext.text === 'string' && ext.text.trim().length > 0) {
+      // Attach any already-cached PDF/web text so shouldUseTabContext can inspect it for zero cost
+      const hydratedTabs = selectedTabs.map((t) => {
+        if (isPdfUrlOrTab(t)) {
+          const cachedPdf = getCachedPdfText(t.id, t.url);
+          if (cachedPdf?.text) {
+            return {
+              ...t,
+              title: cachedPdf.title && isLikelyUuidOrNoiseTitle(t.title) ? cachedPdf.title : t.title,
+              extractedText: cachedPdf.text,
+            };
+          }
+          return t;
+        }
+        const cachedWeb = webTabCacheRef.current.get(t.id);
+        if (cachedWeb && cachedWeb.url === t.url && Date.now() - cachedWeb.updatedAt < WEB_CACHE_TTL_MS) {
           return {
             ...t,
-            title: ext.title || t.title,
-            url: ext.url || t.url,
-            extractedText: ext.text,
+            title: cachedWeb.title || t.title,
+            extractedText: cachedWeb.text,
           };
         }
         return t;
       });
+
+      const needsTabContext =
+        forceUseTabs === true ||
+        contextMode === 'tabs' ||
+        (contextMode === 'auto' && shouldUseTabContext(textToSend, hydratedTabs));
+
+      let activeTabsForContext = hydratedTabs;
+
+      if (needsTabContext) {
+        setLoadingLabel('Reading & synthesizing tabs...');
+
+        // 1. Extract PDFs directly via pdfjs-dist (if not yet cached)
+        const pdfTabsMissing = hydratedTabs.filter(
+          (t) => isPdfUrlOrTab(t) && (!t.extractedText || !t.extractedText.trim())
+        );
+        const pdfExtractedMap = new Map<string, { text: string; title?: string }>();
+        if (pdfTabsMissing.length > 0) {
+          await Promise.all(
+            pdfTabsMissing.map(async (pt) => {
+              const res = await extractPdfTextFromUrl(pt.url, pt.id);
+              if (res?.text) {
+                pdfExtractedMap.set(pt.id, { text: res.text, title: res.title });
+              }
+            })
+          );
+        }
+
+        // 2. Only extract web tabs whose cache is missing, stale, or URL changed
+        const webTabIdsToFetch = hydratedTabs
+          .filter((t) => {
+            if (isPdfUrlOrTab(t)) return false;
+            if (!t.url || t.url.startsWith('about:') || t.url.startsWith('mark:') || t.isAtHomePage) return false;
+            const cached = webTabCacheRef.current.get(t.id);
+            return !cached || cached.url !== t.url || Date.now() - cached.updatedAt >= WEB_CACHE_TTL_MS;
+          })
+          .map((t) => t.id);
+
+        let extractedMap: Record<string, { title?: string; url?: string; text?: string }> = {};
+        if (webTabIdsToFetch.length > 0 && window.markAPI?.extractTabsText) {
+          try {
+            extractedMap = await window.markAPI.extractTabsText(webTabIdsToFetch, EXTRACT_PAGE_CONTENT_SCRIPT);
+          } catch {}
+        }
+
+        activeTabsForContext = hydratedTabs.map((t) => {
+          const pdfExt = pdfExtractedMap.get(t.id);
+          if (pdfExt) {
+            return {
+              ...t,
+              title: pdfExt.title && isLikelyUuidOrNoiseTitle(t.title) ? pdfExt.title : t.title,
+              extractedText: pdfExt.text,
+            };
+          }
+          const ext = extractedMap[t.id];
+          if (ext && typeof ext.text === 'string' && ext.text.trim().length > 0) {
+            const title = ext.title || t.title;
+            webTabCacheRef.current.set(t.id, {
+              url: t.url,
+              title,
+              text: ext.text,
+              updatedAt: Date.now(),
+            });
+            return {
+              ...t,
+              title,
+              url: ext.url || t.url,
+              extractedText: ext.text,
+            };
+          }
+          return t;
+        });
+      } else {
+        setLoadingLabel('Answering directly...');
+      }
 
       const latestConfig = await loadAiConfig();
       setAiConfig(latestConfig);
@@ -242,18 +327,22 @@ export const ChatWithTabs: React.FC<ChatWithTabsProps> = ({
         activeTabsForContext,
         messages,
         settings,
-        latestConfig
+        latestConfig,
+        { skipTabContext: !needsTabContext }
       );
 
-      const assistantMessage: ChatMessage = {
-        id: `assistant-${Date.now()}`,
-        role: 'assistant',
-        content: result.response,
-        sources: result.sources,
-        timestamp: Date.now()
-      };
-
-      setMessages((prev) => [...prev, assistantMessage]);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `assistant-${Date.now()}`,
+          role: 'assistant',
+          content: result.response,
+          sources: result.sources,
+          timestamp: Date.now(),
+          usedTabContext: Boolean(result.usedTabContext),
+          queryText: textToSend.trim(),
+        },
+      ]);
     } catch (err: any) {
       setMessages((prev) => [
         ...prev,
@@ -272,7 +361,7 @@ export const ChatWithTabs: React.FC<ChatWithTabsProps> = ({
   if (!isOpen) return null;
 
   return (
-    <aside className="w-96 h-full flex flex-col bg-[#0f1118]/95 backdrop-blur-2xl border-l border-white/[0.08] shadow-2xl z-40 transition-all select-text">
+    <aside className="w-96 h-full flex flex-col bg-[#0f1118]/95 backdrop-blur-2xl border-l border-white/[0.08] shadow-2xl z-40 select-text mark-drawer-in">
       {/* Drawer Header */}
       <div className="h-12 px-4 flex items-center justify-between border-b border-white/[0.08] bg-white/[0.02]">
         <div className="flex items-center space-x-2">
@@ -355,29 +444,66 @@ export const ChatWithTabs: React.FC<ChatWithTabsProps> = ({
       <div className="px-3 py-2 border-b border-white/[0.06] bg-black/20">
         <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1.5">
           <span>Active Context Tabs:</span>
-          <button
-            onClick={() => setSelectedTabIds(new Set(tabs.map(t => t.id)))}
-            className="text-indigo-400 hover:text-indigo-300 text-[10px] underline"
-          >
-            Select All
-          </button>
+          <div className="flex items-center space-x-2">
+            <div className="flex items-center rounded-md bg-white/[0.05] p-0.5 text-[9.5px]">
+              {(['auto', 'tabs', 'off'] as const).map((m) => (
+                <button
+                  key={m}
+                  type="button"
+                  onClick={() => setContextMode(m)}
+                  className={`px-1.5 py-0.5 rounded transition-colors cursor-pointer capitalize ${
+                    contextMode === m
+                      ? 'bg-purple-500/30 text-purple-200 font-medium'
+                      : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                  title={
+                    m === 'auto'
+                      ? 'Smart: skip tab context for off-topic questions'
+                      : m === 'tabs'
+                      ? 'Always include selected tabs'
+                      : 'General chat only (fastest, no tabs)'
+                  }
+                >
+                  {m}
+                </button>
+              ))}
+            </div>
+            <button
+              onClick={() => setSelectedTabIds(new Set(tabs.map(t => t.id)))}
+              className="text-indigo-400 hover:text-indigo-300 text-[10px] underline cursor-pointer"
+            >
+              All
+            </button>
+          </div>
         </div>
         <div className="flex flex-wrap gap-1 max-h-24 overflow-y-auto">
           {tabs.map((tab) => {
             const isSelected = selectedTabIds.has(tab.id);
+            const isPdf = isPdfUrlOrTab(tab);
+            const pdfCached = isPdf ? getCachedPdfText(tab.id, tab.url) : null;
+            const pillTitle =
+              tab.customTitle ||
+              (isPdf && isLikelyUuidOrNoiseTitle(tab.title) && pdfCached?.title
+                ? pdfCached.title
+                : tab.title) ||
+              'Untitled';
             return (
               <button
                 key={tab.id}
                 onClick={() => toggleTabSelection(tab.id)}
-                className={`flex items-center space-x-1 px-2 py-0.5 rounded-full text-[10px] transition-all truncate max-w-[170px] ${
-                  isSelected
+                className={`flex items-center space-x-1 px-2 py-0.5 rounded-full text-[10px] transition-all truncate max-w-[170px] cursor-pointer ${
+                  isSelected && contextMode !== 'off'
                     ? 'bg-purple-500/20 text-purple-200 border border-purple-500/30'
                     : 'bg-white/[0.04] text-slate-500 border border-white/[0.05] opacity-60'
                 }`}
-                title={tab.title}
+                title={pillTitle}
               >
-                <span className={`w-1.5 h-1.5 rounded-full ${isSelected ? 'bg-purple-400' : 'bg-slate-600'}`} />
-                <span className="truncate">{tab.title || 'Untitled'}</span>
+                {isPdf ? (
+                  <FileText className="h-2.5 w-2.5 text-rose-300 shrink-0" />
+                ) : (
+                  <span className={`w-1.5 h-1.5 rounded-full shrink-0 ${isSelected && contextMode !== 'off' ? 'bg-purple-400' : 'bg-slate-600'}`} />
+                )}
+                <span className="truncate">{pillTitle}</span>
               </button>
             );
           })}
@@ -391,7 +517,7 @@ export const ChatWithTabs: React.FC<ChatWithTabsProps> = ({
           return (
             <div
               key={msg.id}
-              className={`flex space-x-2.5 ${isUser ? 'justify-end' : 'justify-start'}`}
+              className={`flex space-x-2.5 mark-msg-in ${isUser ? 'justify-end' : 'justify-start'}`}
             >
               {!isUser && (
                 <div className="w-6 h-6 rounded-full bg-gradient-to-tr from-indigo-500 to-purple-600 flex items-center justify-center flex-shrink-0 mt-0.5 shadow-sm">
@@ -408,6 +534,23 @@ export const ChatWithTabs: React.FC<ChatWithTabsProps> = ({
               >
                 {/* Render Markdown formatting safely */}
                 {renderMarkdownBlock(msg.content, onOpenUrl)}
+
+                {/* Fast Off-Topic Mode Notice */}
+                {!isUser && msg.id !== 'welcome' && msg.usedTabContext === false && msg.queryText && (
+                  <div className="mt-2 pt-2 border-t border-white/[0.06] flex items-center justify-between text-[10px] text-slate-400">
+                    <span className="flex items-center space-x-1">
+                      <Zap className="h-2.5 w-2.5 text-amber-300" />
+                      <span>Fast reply · skipped tabs</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleSend(msg.queryText, true)}
+                      className="text-indigo-400 hover:text-indigo-300 underline cursor-pointer"
+                    >
+                      Re-ask with tabs
+                    </button>
+                  </div>
+                )}
 
                 {/* Sources / Tab Citations */}
                 {msg.sources && msg.sources.length > 0 && (
@@ -442,11 +585,11 @@ export const ChatWithTabs: React.FC<ChatWithTabsProps> = ({
         })}
 
         {isLoading && (
-          <div className="flex space-x-2.5 items-center text-slate-400 text-xs py-2">
+          <div className="flex space-x-2.5 items-center text-slate-400 text-xs py-2 mark-msg-in">
             <div className="w-6 h-6 rounded-full bg-purple-600/30 flex items-center justify-center">
               <Loader2 className="h-3.5 w-3.5 text-purple-400 animate-spin" />
             </div>
-            <span>Mark is reading & synthesizing tabs...</span>
+            <span>{loadingLabel}</span>
           </div>
         )}
 

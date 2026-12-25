@@ -23,15 +23,21 @@ import {
   Pencil,
   KeyRound,
   Moon,
-  Cpu
+  Cpu,
+  ChevronUp,
+  ChevronDown
 } from 'lucide-react';
 import { AppSettings, HistoryItem, ExtensionItem, BrowserPrefs, UpdateCheckResult, AllSitePrefsData } from '../types/browser';
 import { ClearBrowsingDataModal } from './ClearBrowsingDataModal';
 import { AiSettingsSection } from './AiSettingsSection';
+import { DownloadsManagerContent } from './DownloadsManagerContent';
 import {
   HOMESCREEN_THEMES,
   HomescreenPrefs,
   DEFAULT_HOMESCREEN_PREFS,
+  DEFAULT_QUICK_LINKS,
+  QuickLaunchShortcut,
+  normalizeShortcutUrl,
   loadHomescreenPrefs,
   saveHomescreenPrefs,
   resolveHomescreenColors
@@ -93,6 +99,79 @@ export const FullSettings: React.FC<FullSettingsProps> = ({
     });
   };
   const resolvedHomescreenTheme = resolveHomescreenColors(homescreenPrefs);
+
+  // Quick-Launch shortcut editor state
+  const [newShortcutLabel, setNewShortcutLabel] = useState('');
+  const [newShortcutUrl, setNewShortcutUrl] = useState('');
+  const [editingShortcutId, setEditingShortcutId] = useState<string | null>(null);
+  const [editShortcutLabel, setEditShortcutLabel] = useState('');
+  const [editShortcutUrl, setEditShortcutUrl] = useState('');
+
+  const handleAddQuickLink = () => {
+    const normalized = normalizeShortcutUrl(newShortcutUrl);
+    if (!normalized) return;
+    let label = newShortcutLabel.trim();
+    if (!label) {
+      try {
+        label = new URL(normalized).hostname.replace(/^www\./, '');
+      } catch {
+        label = normalized;
+      }
+    }
+    const nextItem: QuickLaunchShortcut = {
+      id: `ql-${Date.now()}`,
+      label,
+      url: normalized
+    };
+    updateHomescreen({
+      quickLinks: [...homescreenPrefs.quickLinks, nextItem],
+      showQuickLinks: true
+    });
+    setNewShortcutLabel('');
+    setNewShortcutUrl('');
+  };
+
+  const handleDeleteQuickLink = (id: string) => {
+    updateHomescreen({
+      quickLinks: homescreenPrefs.quickLinks.filter((q) => q.id !== id)
+    });
+    if (editingShortcutId === id) setEditingShortcutId(null);
+  };
+
+  const handleMoveQuickLink = (idx: number, dir: -1 | 1) => {
+    const targetIdx = idx + dir;
+    if (targetIdx < 0 || targetIdx >= homescreenPrefs.quickLinks.length) return;
+    const next = homescreenPrefs.quickLinks.slice();
+    const [item] = next.splice(idx, 1);
+    next.splice(targetIdx, 0, item);
+    updateHomescreen({ quickLinks: next });
+  };
+
+  const handleStartEditQuickLink = (item: QuickLaunchShortcut) => {
+    setEditingShortcutId(item.id);
+    setEditShortcutLabel(item.label);
+    setEditShortcutUrl(item.url);
+  };
+
+  const handleSaveEditQuickLink = () => {
+    if (!editingShortcutId) return;
+    const normalized = normalizeShortcutUrl(editShortcutUrl);
+    if (!normalized) return;
+    let label = editShortcutLabel.trim();
+    if (!label) {
+      try {
+        label = new URL(normalized).hostname.replace(/^www\./, '');
+      } catch {
+        label = normalized;
+      }
+    }
+    updateHomescreen({
+      quickLinks: homescreenPrefs.quickLinks.map((q) =>
+        q.id === editingShortcutId ? { ...q, label, url: normalized } : q
+      )
+    });
+    setEditingShortcutId(null);
+  };
 
   // Shields state
   const [isShieldsEnabled, setIsShieldsEnabled] = useState(true);
@@ -629,19 +708,19 @@ export const FullSettings: React.FC<FullSettingsProps> = ({
                       Go
                     </span>
                   </div>
-                  {homescreenPrefs.showQuickLinks && (
-                    <div className="flex items-center space-x-2 pt-0.5">
-                      {['Google', 'YouTube', 'GitHub', 'Gmail'].map((item) => (
+                  {homescreenPrefs.showQuickLinks && homescreenPrefs.quickLinks.length > 0 && (
+                    <div className="flex flex-wrap justify-center items-center gap-1.5 pt-0.5">
+                      {homescreenPrefs.quickLinks.slice(0, 5).map((item) => (
                         <span
-                          key={item}
-                          className="px-2 py-0.5 rounded-md text-[10px] border"
+                          key={item.id}
+                          className="px-2 py-0.5 rounded-md text-[10px] border truncate max-w-[90px]"
                           style={{
                             backgroundColor: resolvedHomescreenTheme.card,
                             borderColor: 'rgba(255,255,255,0.08)',
                             color: resolvedHomescreenTheme.text
                           }}
                         >
-                          {item}
+                          {item.label}
                         </span>
                       ))}
                     </div>
@@ -862,6 +941,165 @@ export const FullSettings: React.FC<FullSettingsProps> = ({
                   >
                     <span className="w-5 h-5 rounded-full bg-white shadow" />
                   </button>
+                </div>
+
+                {/* Quick-Launch Shortcuts Manager */}
+                <div className="space-y-3 pt-2 border-t border-white/[0.06]">
+                  <div className="flex items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold text-white">Manage Quick-Launch Shortcuts</div>
+                      <div className="text-[11px] text-stone-400">
+                        Add, edit, reorder, or remove site shortcuts shown on your New Tab screen.
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => updateHomescreen({ quickLinks: DEFAULT_QUICK_LINKS })}
+                      className="px-2.5 py-1 rounded-lg bg-white/[0.05] hover:bg-white/[0.1] border border-white/[0.08] text-[10.5px] text-stone-300 hover:text-white transition-colors cursor-pointer shrink-0"
+                    >
+                      Reset Defaults
+                    </button>
+                  </div>
+
+                  {/* Existing Shortcuts List */}
+                  <div className="space-y-1.5">
+                    {homescreenPrefs.quickLinks.length === 0 ? (
+                      <div className="text-[11px] text-stone-500 bg-[#0d0c11] border border-white/[0.06] rounded-xl px-3.5 py-3 text-center">
+                        No shortcuts yet — add one below.
+                      </div>
+                    ) : (
+                      homescreenPrefs.quickLinks.map((item, idx) => {
+                        const isEditing = editingShortcutId === item.id;
+                        return (
+                          <div
+                            key={item.id}
+                            className="rounded-xl bg-[#0d0c11] border border-white/[0.07] px-3 py-2 flex items-center gap-2"
+                          >
+                            {isEditing ? (
+                              <>
+                                <input
+                                  type="text"
+                                  value={editShortcutLabel}
+                                  onChange={(e) => setEditShortcutLabel(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') handleSaveEditQuickLink();
+                                    if (e.key === 'Escape') setEditingShortcutId(null);
+                                  }}
+                                  placeholder="Label"
+                                  className="w-32 px-2.5 py-1.5 rounded-lg bg-white/[0.05] border border-white/[0.1] text-xs text-white focus:outline-none focus:border-purple-500/50"
+                                />
+                                <input
+                                  type="text"
+                                  value={editShortcutUrl}
+                                  onChange={(e) => setEditShortcutUrl(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') handleSaveEditQuickLink();
+                                    if (e.key === 'Escape') setEditingShortcutId(null);
+                                  }}
+                                  placeholder="https://example.com"
+                                  className="flex-1 min-w-0 px-2.5 py-1.5 rounded-lg bg-white/[0.05] border border-white/[0.1] text-xs text-white font-mono focus:outline-none focus:border-purple-500/50"
+                                />
+                                <button
+                                  type="button"
+                                  onClick={handleSaveEditQuickLink}
+                                  className="p-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 cursor-pointer"
+                                  title="Save shortcut"
+                                >
+                                  <Check className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingShortcutId(null)}
+                                  className="p-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.12] text-stone-400 hover:text-white cursor-pointer"
+                                  title="Cancel"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                </button>
+                              </>
+                            ) : (
+                              <>
+                                <Globe className="h-3.5 w-3.5 text-purple-400 shrink-0" />
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-xs font-medium text-stone-100 truncate">{item.label}</div>
+                                  <div className="text-[10.5px] text-stone-500 font-mono truncate">{item.url}</div>
+                                </div>
+                                <div className="flex items-center space-x-0.5 shrink-0">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleMoveQuickLink(idx, -1)}
+                                    disabled={idx === 0}
+                                    className="p-1 rounded-lg hover:bg-white/[0.08] text-stone-400 hover:text-white disabled:opacity-25 cursor-pointer"
+                                    title="Move up"
+                                  >
+                                    <ChevronUp className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleMoveQuickLink(idx, 1)}
+                                    disabled={idx === homescreenPrefs.quickLinks.length - 1}
+                                    className="p-1 rounded-lg hover:bg-white/[0.08] text-stone-400 hover:text-white disabled:opacity-25 cursor-pointer"
+                                    title="Move down"
+                                  >
+                                    <ChevronDown className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleStartEditQuickLink(item)}
+                                    className="p-1 rounded-lg hover:bg-white/[0.08] text-stone-400 hover:text-purple-300 cursor-pointer"
+                                    title="Edit shortcut"
+                                  >
+                                    <Pencil className="h-3.5 w-3.5" />
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteQuickLink(item.id)}
+                                    className="p-1 rounded-lg hover:bg-rose-500/15 text-stone-400 hover:text-rose-400 cursor-pointer"
+                                    title="Remove shortcut"
+                                  >
+                                    <Trash2 className="h-3.5 w-3.5" />
+                                  </button>
+                                </div>
+                              </>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+
+                  {/* Add New Shortcut Row */}
+                  <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 pt-1">
+                    <input
+                      type="text"
+                      value={newShortcutLabel}
+                      onChange={(e) => setNewShortcutLabel(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleAddQuickLink();
+                      }}
+                      placeholder="Label (e.g. ChatGPT)"
+                      maxLength={32}
+                      className="sm:w-36 px-3 py-2 rounded-xl bg-[#0d0c11] border border-white/[0.08] text-xs text-stone-200 placeholder-stone-500 focus:outline-none focus:border-purple-500/50"
+                    />
+                    <input
+                      type="text"
+                      value={newShortcutUrl}
+                      onChange={(e) => setNewShortcutUrl(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') handleAddQuickLink();
+                      }}
+                      placeholder="URL (e.g. chatgpt.com or https://...)"
+                      className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-[#0d0c11] border border-white/[0.08] text-xs text-stone-200 font-mono placeholder-stone-500 focus:outline-none focus:border-purple-500/50"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleAddQuickLink}
+                      disabled={!newShortcutUrl.trim()}
+                      className="px-3.5 py-2 rounded-xl bg-purple-600 hover:bg-purple-500 disabled:opacity-40 text-white text-xs font-semibold flex items-center justify-center space-x-1.5 transition-colors cursor-pointer shrink-0"
+                    >
+                      <Plus className="h-3.5 w-3.5" />
+                      <span>Add</span>
+                    </button>
+                  </div>
                 </div>
 
                 {/* Custom Greeting Text */}
@@ -1588,6 +1826,9 @@ export const FullSettings: React.FC<FullSettingsProps> = ({
                   </button>
                 </div>
               </div>
+
+              {/* Full live Downloads Manager (same features as the Downloads popup) */}
+              <DownloadsManagerContent active={activeSection === 'downloads'} embedded={true} />
             </div>
           )}
 

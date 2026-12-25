@@ -5,14 +5,6 @@ import { resolveNavigationUrl } from '../services/urlResolver';
 import { loadHomescreenPrefs, resolveHomescreenColors, HomescreenPrefs } from '../utils/homescreenThemes';
 import markLogo from '../assets/logo.png';
 
-const QUICK_LAUNCH_LINKS = [
-  { label: 'Google', url: 'https://www.google.com' },
-  { label: 'YouTube', url: 'https://www.youtube.com' },
-  { label: 'GitHub', url: 'https://github.com' },
-  { label: 'Gmail', url: 'https://mail.google.com' },
-  { label: 'Wikipedia', url: 'https://www.wikipedia.org' }
-];
-
 interface HomePageProps {
   onNavigate: (url: string) => void;
   onAskAI?: (prompt: string, mode: 'chat-with-tabs' | 'summarize-active') => void;
@@ -194,13 +186,14 @@ export const HomePage: React.FC<HomePageProps> = ({
         </div>
 
         {/* Quick-Launch Shortcuts (Optional) */}
-        {prefs.showQuickLinks && (
+        {prefs.showQuickLinks && prefs.quickLinks.length > 0 && (
           <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-            {QUICK_LAUNCH_LINKS.map((link) => (
+            {prefs.quickLinks.map((link) => (
               <button
-                key={link.url}
+                key={link.id}
                 type="button"
                 onClick={() => onNavigate(link.url)}
+                title={link.url}
                 className={`px-3 py-1.5 rounded-xl text-xs font-medium border flex items-center space-x-1.5 transition-all hover:scale-105 cursor-pointer ${
                   prefs.cardSurface === 'glass' ? 'backdrop-blur-md' : ''
                 }`}

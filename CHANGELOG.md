@@ -2,14 +2,32 @@
 
 All notable changes to Mark Browser are documented in this file.
 
-## [v1.1.0] - 2026-12-21
+## [v1.1.0] - 2026-12-25
 
 ### Added
-- **AI & Talk with Tabs Settings page** (`mark://settings?section=ai`) with support for 15 provider options: Built-in Local Fallback, Google Gemini, OpenAI, Anthropic Claude, xAI Grok, DeepSeek, Groq, Mistral AI, Perplexity, OpenRouter, Together AI, Cohere, Ollama (local), LM Studio (local), and Custom OpenAI-compatible endpoints.
-- **Native Rust AI proxy** (`src-rust/src/ai.rs`) routing requests through `ureq` on a background thread (avoids browser CORS issues and redacts API keys from error messages).
-- **Local API key storage** in `%LOCALAPPDATA%\MarkBrowser\ai_config.json`, remembering separate keys, models, and base URLs per provider.
-- **Test Connection** button with live latency and reply/error feedback, plus quick-pick model chips, context limit slider, temperature slider, and optional custom system prompt.
-- **Multi-turn conversation history** in Talk with Tabs and a live clickable **active provider bar** + Settings shortcut in the chat drawer header.
+- **Multi-LLM AI & Talk with Tabs Settings** (`mark://settings?section=ai`) supporting 15 providers: Built-in Local Fallback, Google Gemini (updated default `gemini-3.8-flash`), OpenAI, Anthropic Claude, xAI Grok, DeepSeek, Groq, Mistral AI, Perplexity, OpenRouter, Together AI, Cohere, Ollama (local), LM Studio (local), and Custom OpenAI-compatible endpoints.
+- **Native Rust AI proxy** (`src-rust/src/ai.rs`) routing requests through `ureq` with local per-provider API key storage in `%LOCALAPPDATA%\MarkBrowser\ai_config.json`, Test Connection button, quick-pick model chips, context/temperature sliders, and custom system prompt.
+- **Smarter Talk with Tabs**: multi-turn conversation history, **Auto / Tabs / Off** context mode toggle, fast off-topic replies that skip re-reading tabs (with **Re-ask with tabs**), 3-minute web tab text cache, and **full-text PDF extraction** (up to end-of-document references).
+- **Drag-and-drop tab reordering & smart child-tab placement**: reorder pinned and regular tabs directly in the sidebar, and open child tabs after existing siblings from the same opener tab.
+- **Customizable Quick-Launch Shortcuts & custom tab icons**: add, edit, reorder, delete, and reset homescreen shortcuts in Settings, and upload custom `PNG/JPG/WebP/SVG/ICO` icons for tabs and pinned items.
+- **Bookmarks Manager & Bookmarks Bar toggle**: toggle the Bookmarks Bar from the top-right menu, manage/edit/search/reorder bookmarks in a dedicated manager modal, and detect already-bookmarked tabs in the tab right-click menu (**Remove from bookmarks**).
+- **Browser-wide selection right-click menu & Omnibar Paste**: right-click selected text anywhere (web pages, PDFs, UI) to **Copy** or **Web search**; right-click the search bar for **Paste** (disabled when clipboard is empty).
+- **Full Downloads page in Settings** (`mark://settings?section=downloads`) sharing the live UI with the Downloads overlay, plus click-outside-to-close and a **Full View** redirect button.
+- **High-precision download progress**: 2-decimal percentages (`25.43%`, capped at `99.99%` while active), fixed 2-decimal GB/TB sizes, `tabular-nums`, live ETA, and an automatic **Reconnecting… / Waiting for server…** stalled-state indicator.
+- **Smoother UI animations** across tabs, modals, drawers, dropdowns, omnibar, and chat messages (respecting `prefers-reduced-motion`).
+
+### Improved & Fixed
+- **PDF Studio overhaul**:
+  - Kept Mark's native `PDFStudio` viewer for local, `blob:`, and online remote PDFs with native Rust fetching (`FetchRemotePdf`) to bypass CORS errors.
+  - Continuous vertical scrolling across all pages with lazy rendering and scroll-synced page counter.
+  - Fixed text selection inside PDFs and added native Rust PDF downloading (`SavePdfDownload`).
+  - Fixed **Find in PDF** deduplication, split-word/phrase matching, and `Ctrl+F` routing.
+  - Fixed **Two-Page Spread View**, native **Fullscreen**, and added **Fullscreen toolbar Pin/Unpin** (taskbar-style proximity auto-hide) with **4-side docking** (top/bottom/left/right).
+  - Upgraded **Pages** menu with click-to-jump, drag-and-drop / arrow page reordering, and ordered PDF export.
+  - Fixed **two-finger trackpad pinch zoom** on PDF Studio.
+  - Full-document **OCR** text extraction across all pages with **Copy All** and **Save .txt**.
+- **Reliable large downloads**: automatic HTTP `Range` resume with exponential backoff (up to 15 retries), premature-EOF detection, and longer timeouts for huge files.
+- **Background download survival**: closing a tab with an active download keeps its WebView alive silently until finished, and blank transient `Loading...` popup tabs created by download links auto-close automatically.
 
 ## [v1.0.0] - 2026-12-21
 

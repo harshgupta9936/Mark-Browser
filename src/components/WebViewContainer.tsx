@@ -6,6 +6,7 @@ import { FullSettings } from './FullSettings';
 import { DiaExtensionsPage } from './DiaExtensionsPage';
 import { X, ArrowLeftRight, Globe, Loader2 } from 'lucide-react';
 import { getCachedOrPredictedSiteColor, saveSiteColorToCache } from '../utils/colorUtils';
+import { isLikelyUuidOrNoiseTitle, isPdfUrlOrTab } from '../services/pdfTextCache';
 
 interface WebViewContainerProps {
   tabs: Tab[];
@@ -36,11 +37,7 @@ const isTabInternalPage = (tab?: Tab) => {
     tab.url === 'mark://extensions' ||
     tab.url === 'about:extensions' ||
     tab.url === 'chrome://extensions';
-  const isPDF =
-    tab.url === 'mark://pdf' ||
-    tab.url.toLowerCase().includes('.pdf') ||
-    tab.url.toLowerCase().includes('application/pdf') ||
-    Boolean(tab.title && tab.title.toLowerCase().includes('.pdf'));
+  const isPDF = isPdfUrlOrTab(tab);
   return isEmpty || Boolean(tab.isAtHomePage) || isSettings || isHistory || isExtensions || isPDF;
 };
 
@@ -89,11 +86,7 @@ const SingleTabItem: React.FC<{
     tab.url === 'mark://extensions' ||
     tab.url === 'about:extensions' ||
     tab.url === 'chrome://extensions';
-  const isPDF =
-    tab.url === 'mark://pdf' ||
-    tab.url.toLowerCase().includes('.pdf') ||
-    tab.url.toLowerCase().includes('application/pdf') ||
-    Boolean(tab.title && tab.title.toLowerCase().includes('.pdf'));
+  const isPDF = isPdfUrlOrTab(tab);
 
   const isInternalPage = isEmptyTab || tab.isAtHomePage || isSettings || isHistory || isExtensions || isPDF;
 
@@ -188,6 +181,7 @@ const SingleTabItem: React.FC<{
         />
       ) : isPDF ? (
         <PDFStudio
+          tabId={tab.id}
           documentTitle={tab.title || 'PDF Studio Document'}
           fileUrl={
             tab.url && tab.url !== 'mark://pdf'
@@ -204,10 +198,17 @@ const SingleTabItem: React.FC<{
             }
           }}
           onOpenFile={(newUrl, newTitle) => {
-            onUpdateTab(tab.id, { url: newUrl, title: newTitle });
+            onUpdateTab(tab.id, { url: newUrl, title: newTitle, extractedText: undefined });
           }}
           onOpenNewTab={(targetUrl) => {
             onNewTabWithUrl(targetUrl);
+          }}
+          onTextExtracted={(text, _pageCount, metaTitle) => {
+            const updates: Partial<Tab> = { extractedText: text, isLoading: false };
+            if (metaTitle && isLikelyUuidOrNoiseTitle(tab.title)) {
+              updates.title = metaTitle;
+            }
+            onUpdateTab(tab.id, updates);
           }}
         />
       ) : isExtensions ? (

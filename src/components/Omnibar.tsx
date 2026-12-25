@@ -209,11 +209,11 @@ export const Omnibar: React.FC<OmnibarProps> = ({
 
   return (
     <div
-      className="fixed inset-0 bg-black/60 backdrop-blur-md z-50 flex items-start justify-center pt-24 px-4 transition-all animate-in fade-in duration-150"
+      className="fixed inset-0 bg-black/60 backdrop-blur-md z-50 flex items-start justify-center pt-24 px-4 mark-fade-in"
       onClick={onClose}
     >
       <div
-        className="w-full max-w-2xl glass-dropdown rounded-2xl overflow-hidden shadow-2xl omnibar-glow border border-white/[0.12] transition-all"
+        className="w-full max-w-2xl glass-dropdown rounded-2xl overflow-hidden shadow-2xl omnibar-glow border border-white/[0.12] mark-modal-pop"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Omnibar Input Field */}

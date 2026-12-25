@@ -3,6 +3,7 @@ import { Tab } from '../types/browser';
 import { Plus, X, Globe, Loader2, ChevronDown, VolumeX, Moon } from 'lucide-react';
 import { DiaDropdown } from './DiaDropdown';
 import { TabContextMenu, TabContextMenuState } from './TabContextMenu';
+import { isBookmarked } from '../services/bookmarkService';
 import markLogo from '../assets/logo.png';
 
 interface SidebarProps {
@@ -33,6 +34,7 @@ interface SidebarProps {
   onAddToBookmarks: (tabId: string) => void;
   onCloseOtherTabs: (tabId: string) => void;
   onCloseTabsBelow: (tabId: string) => void;
+  onReorderTab?: (sourceId: string, targetId: string, position: 'before' | 'after') => void;
 }
 
 export const Sidebar: React.FC<SidebarProps> = ({
@@ -63,8 +65,13 @@ export const Sidebar: React.FC<SidebarProps> = ({
   onAddToBookmarks,
   onCloseOtherTabs,
   onCloseTabsBelow,
+  onReorderTab,
 }) => {
   const [isDiaOpen, setIsDiaOpen] = useState(false);
+  const [draggedTabId, setDraggedTabId] = useState<string | null>(null);
+  const [draggedIsPinned, setDraggedIsPinned] = useState<boolean>(false);
+  const [dropTargetId, setDropTargetId] = useState<string | null>(null);
+  const [dropPosition, setDropPosition] = useState<'before' | 'after'>('after');
   const [contextMenu, setContextMenu] = useState<TabContextMenuState>({
     isOpen: false,
     x: 0,
@@ -80,6 +87,57 @@ export const Sidebar: React.FC<SidebarProps> = ({
   const isSplitActive = !!splitTabId && splitTabId !== activeTabId && tabs.some((t) => t.id === splitTabId);
   const focusedTabId = isSplitActive && activeSplitPane === 'right' ? (splitTabId as string) : activeTabId;
 
+  const clearDragState = () => {
+    setDraggedTabId(null);
+    setDropTargetId(null);
+  };
+
+  const handleTabDragStart = (e: React.DragEvent, tab: Tab, isPinned: boolean) => {
+    setDraggedTabId(tab.id);
+    setDraggedIsPinned(isPinned);
+    e.dataTransfer.effectAllowed = 'move';
+    try {
+      e.dataTransfer.setData('text/plain', tab.id);
+    } catch {}
+  };
+
+  const handleTabDragOver = (
+    e: React.DragEvent,
+    targetTab: Tab,
+    targetIsPinned: boolean
+  ) => {
+    if (!draggedTabId || draggedTabId === targetTab.id || draggedIsPinned !== targetIsPinned) {
+      return;
+    }
+    e.preventDefault();
+    e.dataTransfer.dropEffect = 'move';
+    const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+    const pos: 'before' | 'after' = targetIsPinned
+      ? e.clientX < rect.left + rect.width / 2
+        ? 'before'
+        : 'after'
+      : e.clientY < rect.top + rect.height / 2
+      ? 'before'
+      : 'after';
+    if (dropTargetId !== targetTab.id || dropPosition !== pos) {
+      setDropTargetId(targetTab.id);
+      setDropPosition(pos);
+    }
+  };
+
+  const handleTabDrop = (
+    e: React.DragEvent,
+    targetTab: Tab,
+    targetIsPinned: boolean
+  ) => {
+    e.preventDefault();
+    const sourceId = draggedTabId || e.dataTransfer.getData('text/plain');
+    if (sourceId && sourceId !== targetTab.id && draggedIsPinned === targetIsPinned) {
+      onReorderTab?.(sourceId, targetTab.id, dropPosition);
+    }
+    clearDragState();
+  };
+
   const handleContextMenu = (e: React.MouseEvent, tab: Tab, isPinned: boolean) => {
     e.preventDefault();
     e.stopPropagation();
@@ -91,7 +149,8 @@ export const Sidebar: React.FC<SidebarProps> = ({
       isPinned,
       hasBeenOpened: Boolean(tab.hasBeenOpened),
       hasUrl: Boolean(tab.url && tab.url !== 'about:blank' && !tab.url.startsWith('mark:')),
-      isMuted: tab.isMuted
+      isMuted: tab.isMuted,
+      isBookmarked: Boolean(tab.url && isBookmarked(tab.url))
     });
   };
 
@@ -143,9 +202,22 @@ export const Sidebar: React.FC<SidebarProps> = ({
               return (
                 <button
                   key={tab.id}
+                  draggable
+                  onDragStart={(e) => handleTabDragStart(e, tab, true)}
+                  onDragOver={(e) => handleTabDragOver(e, tab, true)}
+                  onDrop={(e) => handleTabDrop(e, tab, true)}
+                  onDragEnd={clearDragState}
                   onClick={() => onSelectTab(tab.id)}
                   onContextMenu={(e) => handleContextMenu(e, tab, true)}
-                  className={`relative h-10 rounded-xl border flex items-center justify-center transition-all group shadow-sm cursor-pointer ${
+                  className={`relative h-10 rounded-xl border flex items-center justify-center transition-all duration-150 mark-smooth-ease group shadow-sm cursor-pointer active:scale-[0.96] ${
+                    draggedTabId === tab.id ? 'opacity-40 scale-95' : ''
+                  } ${
+                    dropTargetId === tab.id && draggedIsPinned
+                      ? dropPosition === 'before'
+                        ? 'ring-2 ring-purple-400/70 ring-inset'
+                        : 'ring-2 ring-indigo-400/70 ring-inset'
+                      : ''
+                  } ${
                     isFocused
                       ? 'bg-white/[0.14] border-white/[0.18] text-white shadow-md'
                       : isInSplit
@@ -175,7 +247,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                     />
                   )}
                   {tab.customIcon ? (
-                    <span className="text-sm">{tab.customIcon}</span>
+                    /^(data:image\/|https?:\/\/)/i.test(tab.customIcon) ? (
+                      <img src={tab.customIcon} alt="" className="h-4 w-4 rounded-sm object-contain" />
+                    ) : (
+                      <span className="text-sm">{tab.customIcon}</span>
+                    )
                   ) : isGmail ? (
                     <svg className="h-4 w-4" viewBox="0 0 24 24">
                       <path
@@ -214,16 +290,30 @@ export const Sidebar: React.FC<SidebarProps> = ({
             return (
               <div
                 key={tab.id}
+                draggable
+                onDragStart={(e) => handleTabDragStart(e, tab, false)}
+                onDragOver={(e) => handleTabDragOver(e, tab, false)}
+                onDrop={(e) => handleTabDrop(e, tab, false)}
+                onDragEnd={clearDragState}
                 onClick={() => onSelectTab(tab.id)}
                 onContextMenu={(e) => handleContextMenu(e, tab, false)}
-                className={`group flex items-center h-8 px-2.5 space-x-2 rounded-xl cursor-pointer text-xs transition-all ${
+                className={`relative group flex items-center h-8 px-2.5 space-x-2 rounded-xl cursor-pointer text-xs transition-all duration-150 mark-smooth-ease mark-tab-in active:scale-[0.985] ${
+                  draggedTabId === tab.id ? 'opacity-40 scale-[0.97]' : ''
+                } ${
                   isActive
                     ? 'bg-white/[0.10] text-white shadow-sm border border-white/[0.08]'
                     : isInSplit
                     ? 'bg-purple-500/[0.08] text-stone-200 border border-purple-400/25'
-                    : 'text-stone-400 hover:text-stone-200 hover:bg-white/[0.04]'
+                    : 'text-stone-400 hover:text-stone-200 hover:bg-white/[0.04] border border-transparent'
                 }`}
               >
+                {dropTargetId === tab.id && !draggedIsPinned && (
+                  <span
+                    className={`pointer-events-none absolute left-2 right-2 h-[2px] rounded-full bg-purple-400 shadow-[0_0_8px_rgba(192,132,252,0.8)] ${
+                      dropPosition === 'before' ? '-top-[3px]' : '-bottom-[3px]'
+                    }`}
+                  />
+                )}
                 {/* Tab Favicon / Indicator */}
                 <div className="flex-shrink-0">
                   {tab.isLoading ? (
@@ -231,7 +321,11 @@ export const Sidebar: React.FC<SidebarProps> = ({
                   ) : tab.isAtHomePage ? (
                     <Globe className="h-3.5 w-3.5 text-stone-400 opacity-60" />
                   ) : tab.customIcon ? (
-                    <span className="text-xs">{tab.customIcon}</span>
+                    /^(data:image\/|https?:\/\/)/i.test(tab.customIcon) ? (
+                      <img src={tab.customIcon} alt="" className="h-3.5 w-3.5 rounded-sm object-contain" />
+                    ) : (
+                      <span className="text-xs">{tab.customIcon}</span>
+                    )
                   ) : tab.favicon ? (
                     <img
                       src={tab.favicon}

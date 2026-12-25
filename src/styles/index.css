@@ -160,7 +160,7 @@ html.mark-scrollbar-hover ::-webkit-scrollbar-thumb {
   position: absolute;
   top: 0;
   left: 0;
-  pointer-events: auto;
+  pointer-events: none;
   z-index: 15;
 }
 
@@ -176,6 +176,90 @@ html.mark-scrollbar-hover ::-webkit-scrollbar-thumb {
 .pdf-hyperlink:hover {
   background-color: rgba(59, 130, 246, 0.18);
   outline: 1.5px solid rgba(59, 130, 246, 0.5);
+}
+
+/* Smooth GPU-accelerated animations */
+@keyframes markFadeIn {
+  from { opacity: 0; }
+  to { opacity: 1; }
+}
+
+@keyframes markModalPop {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 10px, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes markDrawerSlideIn {
+  from {
+    opacity: 0;
+    transform: translate3d(24px, 0, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes markTabIn {
+  from {
+    opacity: 0;
+    transform: translate3d(-8px, 0, 0) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+}
+
+@keyframes markMsgIn {
+  from {
+    opacity: 0;
+    transform: translate3d(0, 6px, 0);
+  }
+  to {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.mark-fade-in {
+  animation: markFadeIn 160ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.mark-modal-pop {
+  animation: markModalPop 200ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.mark-drawer-in {
+  animation: markDrawerSlideIn 220ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.mark-tab-in {
+  animation: markTabIn 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.mark-msg-in {
+  animation: markMsgIn 180ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.mark-smooth-ease {
+  transition-timing-function: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mark-fade-in,
+  .mark-modal-pop,
+  .mark-drawer-in,
+  .mark-tab-in,
+  .mark-msg-in {
+    animation: none !important;
+  }
 }
 
 /* Print Stylesheet: Ensures clean, pristine PDF document output */

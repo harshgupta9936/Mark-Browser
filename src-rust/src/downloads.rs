@@ -280,6 +280,176 @@ fn sanitize_filename(raw: &str) -> String {
     cleaned.trim().trim_matches('.').to_string()
 }
 
+fn encode_base64(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        if chunk.len() > 1 {
+            out.push(TABLE[((n >> 6) & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if chunk.len() > 2 {
+            out.push(TABLE[(n & 63) as usize] as char);
+        } else {
+            out.push('=');
+        }
+    }
+    out
+}
+
+/// Fetches a remote http/https PDF through Rust (bypasses browser CORS in PDF Studio).
+pub fn fetch_remote_pdf_base64(url: &str) -> Result<(String, String), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("Only http/https URLs are supported".to_string());
+    }
+    let agent = ureq::AgentBuilder::new()
+        .timeout_connect(Duration::from_secs(15))
+        .timeout_read(Duration::from_secs(60))
+        .build();
+
+    let resp = agent
+        .get(trimmed)
+        .set(
+            "User-Agent",
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+        )
+        .set("Accept", "application/pdf,*/*")
+        .call()
+        .map_err(|e| match e {
+            ureq::Error::Status(code, _) => format!("Server returned HTTP {}", code),
+            ureq::Error::Transport(t) => format!("Network error: {}", t),
+        })?;
+
+    let content_type = resp.header("Content-Type").unwrap_or("").to_ascii_lowercase();
+    let content_disp = resp.header("Content-Disposition").unwrap_or("").to_string();
+    let max_bytes: u64 = 60 * 1024 * 1024;
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed to read PDF stream: {}", e))?;
+
+    if bytes.len() as u64 > max_bytes {
+        return Err("PDF is larger than 60 MB limit".to_string());
+    }
+    if bytes.is_empty() {
+        return Err("Remote PDF response was empty".to_string());
+    }
+    // Check PDF magic header (%PDF-) or reject obvious HTML error/login pages
+    let is_pdf_magic = bytes.len() >= 5 && &bytes[0..5] == b"%PDF-";
+    if !is_pdf_magic && content_type.contains("text/html") {
+        return Err("Server returned a webpage instead of a PDF (may require sign-in)".to_string());
+    }
+
+    let suggested_name = parse_content_disposition_filename(&content_disp).unwrap_or_default();
+    Ok((encode_base64(&bytes), suggested_name))
+}
+
+fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for b in input.bytes() {
+        let val = match b {
+            b'A'..=b'Z' => b - b'A',
+            b'a'..=b'z' => b - b'a' + 26,
+            b'0'..=b'9' => b - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            b'=' => break,
+            b' ' | b'\n' | b'\r' | b'\t' => continue,
+            _ => return Err("Invalid base64 data".to_string()),
+        };
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// Saves raw bytes (base64-encoded from UI shell, e.g. PDF Studio export) directly to disk
+/// via Mark's native Downloads folder or Save As dialog, returning the completed record.
+pub fn save_bytes_download(
+    file_name: &str,
+    base64_data: &str,
+    ask_save: bool,
+) -> Result<Option<DownloadItemRecord>, String> {
+    let bytes = decode_base64(base64_data)?;
+    if bytes.is_empty() {
+        return Err("PDF data is empty".to_string());
+    }
+
+    let safe_name = if file_name.trim().is_empty() {
+        "document.pdf".to_string()
+    } else {
+        let s = sanitize_filename(file_name.trim());
+        if s.is_empty() {
+            "document.pdf".to_string()
+        } else if s.to_ascii_lowercase().ends_with(".pdf") {
+            s
+        } else {
+            format!("{}.pdf", s)
+        }
+    };
+
+    let suggested = resolve_safe_download_path(Path::new(&safe_name), "", "", "application/pdf");
+    let suggested_str = suggested.to_string_lossy().to_string();
+
+    let final_path = if ask_save {
+        match prompt_save_file_dialog(&suggested) {
+            Some(chosen) => {
+                release_download_path(&suggested_str);
+                reserve_download_path(&chosen);
+                chosen
+            }
+            None => {
+                release_download_path(&suggested_str);
+                return Ok(None);
+            }
+        }
+    } else {
+        suggested
+    };
+
+    let final_str = final_path.to_string_lossy().to_string();
+    let write_res = fs::write(&final_path, &bytes);
+    release_download_path(&final_str);
+    write_res.map_err(|e| format!("Failed to save file: {}", e))?;
+
+    let final_file_name = final_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(&safe_name)
+        .to_string();
+    let now = now_millis();
+    let size = bytes.len() as i64;
+    Ok(Some(DownloadItemRecord {
+        id: format!("dl-pdf-{}-{}", std::process::id(), now),
+        file_name: final_file_name,
+        received_bytes: size,
+        total_bytes: size,
+        state: "completed".to_string(),
+        is_paused: false,
+        speed: 0.0,
+        save_path: final_str,
+        url: "mark://pdf".to_string(),
+        start_time: now,
+        completed_at: Some(now),
+        file_exists: true,
+    }))
+}
+
 pub fn resolve_safe_download_path(
     proposed_path: &Path,
     uri: &str,
@@ -460,22 +630,41 @@ pub fn start_direct_download<FProgress, FDone>(
     FProgress: Fn(DownloadItemRecord) + Send + 'static,
     FDone: Fn(DownloadItemRecord) + Send + 'static,
 {
+    use std::io::{Seek, SeekFrom};
+
     std::thread::spawn(move || {
+        const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        const MAX_RETRIES: u32 = 15;
+        const STABLE_BYTES_TO_RESET_RETRY: i64 = 256 * 1024;
+
         let start_ms = now_millis();
         let agent = ureq::AgentBuilder::new()
-            .timeout_connect(Duration::from_secs(15))
-            .timeout_read(Duration::from_secs(60))
+            .timeout_connect(Duration::from_secs(20))
+            .timeout_read(Duration::from_secs(90))
             .redirects(10)
             .build();
 
-        let resp = match agent
-            .get(&url)
-            .set(
-                "User-Agent",
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
-            )
-            .call()
-        {
+        let make_request = |offset: i64| -> Result<ureq::Response, ureq::Error> {
+            let mut req = agent
+                .get(&url)
+                .set("User-Agent", UA)
+                .set("Accept-Encoding", "identity");
+            if offset > 0 {
+                req = req.set("Range", &format!("bytes={}-", offset));
+            }
+            req.call()
+        };
+
+        let parse_content_range_total = |resp: &ureq::Response| -> Option<i64> {
+            let cr = resp.header("Content-Range")?;
+            let total_str = cr.rsplit('/').next()?.trim();
+            if total_str == "*" {
+                return None;
+            }
+            total_str.parse::<i64>().ok().filter(|&v| v > 0)
+        };
+
+        let initial_resp = match make_request(0) {
             Ok(r) => r,
             Err(e) => {
                 if let Some(ref p) = override_path {
@@ -546,13 +735,18 @@ pub fn start_direct_download<FProgress, FDone>(
             return;
         }
 
-        let content_disp = resp.header("Content-Disposition").unwrap_or("").to_string();
-        let mime = resp.header("Content-Type").unwrap_or("").to_string();
-        let total_bytes: i64 = resp
+        let content_disp = initial_resp.header("Content-Disposition").unwrap_or("").to_string();
+        let mime = initial_resp.header("Content-Type").unwrap_or("").to_string();
+        let mut total_bytes: i64 = initial_resp
             .header("Content-Length")
             .and_then(|v| v.parse::<i64>().ok())
             .unwrap_or(0)
             .max(0);
+        if total_bytes == 0 {
+            if let Some(cr_total) = parse_content_range_total(&initial_resp) {
+                total_bytes = cr_total;
+            }
+        }
 
         let save_path = match override_path {
             Some(chosen) => chosen,
@@ -603,12 +797,97 @@ pub fn start_direct_download<FProgress, FDone>(
             file_exists: false,
         });
 
-        let mut reader = resp.into_reader();
-        let mut buf = [0u8; 64 * 1024];
+        let mut reader = initial_resp.into_reader();
+        let mut buf = vec![0u8; 256 * 1024];
         let mut received: i64 = 0;
+        let mut retries: u32 = 0;
+        let mut bytes_since_reconnect: i64 = 0;
         let mut speed_window_start = Instant::now();
         let mut speed_window_bytes: i64 = 0;
         let mut last_emit = Instant::now();
+
+        let sleep_interruptible = |total_ms: u64, cancel: &AtomicBool| -> bool {
+            let mut waited = 0u64;
+            while waited < total_ms {
+                if cancel.load(Ordering::Relaxed) {
+                    return true;
+                }
+                let step = (total_ms - waited).min(100);
+                std::thread::sleep(Duration::from_millis(step));
+                waited += step;
+            }
+            cancel.load(Ordering::Relaxed)
+        };
+
+        // Reconnect using HTTP Range from exact byte offset `received`
+        let try_reconnect = |out_file: &mut fs::File,
+                             received: &mut i64,
+                             total_bytes: &mut i64,
+                             retries: &mut u32|
+         -> Result<Box<dyn Read + Send + Sync>, String> {
+            loop {
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err("cancelled".to_string());
+                }
+                while pause_flag.load(Ordering::Relaxed) && !cancel_flag.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(120));
+                }
+                if cancel_flag.load(Ordering::Relaxed) {
+                    return Err("cancelled".to_string());
+                }
+                if *retries >= MAX_RETRIES {
+                    return Err(format!(
+                        "Stream stopped after {} retries ({} / {} bytes)",
+                        MAX_RETRIES, *received, *total_bytes
+                    ));
+                }
+                *retries += 1;
+                let backoff_secs = (1u64 << (*retries - 1).min(4)).min(15);
+                eprintln!(
+                    "[Mark Downloads] Reconnecting {} at byte {} (attempt {}/{}, wait {}s)",
+                    file_name, *received, *retries, MAX_RETRIES, backoff_secs
+                );
+                if sleep_interruptible(backoff_secs * 1000, &cancel_flag) {
+                    return Err("cancelled".to_string());
+                }
+
+                match make_request(*received) {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if *received > 0 && status == 206 {
+                            if let Some(cr_total) = parse_content_range_total(&resp) {
+                                *total_bytes = cr_total;
+                            }
+                            let _ = out_file.flush();
+                            let _ = out_file.seek(SeekFrom::Start(*received as u64));
+                            return Ok(resp.into_reader());
+                        } else if status == 200 {
+                            // Server ignored Range header; restart cleanly from byte 0
+                            if *received > 0 {
+                                let _ = out_file.set_len(0);
+                                let _ = out_file.seek(SeekFrom::Start(0));
+                                *received = 0;
+                            }
+                            if let Some(cl) = resp
+                                .header("Content-Length")
+                                .and_then(|v| v.parse::<i64>().ok())
+                                .filter(|&v| v > 0)
+                            {
+                                *total_bytes = cl;
+                            }
+                            return Ok(resp.into_reader());
+                        } else {
+                            eprintln!("[Mark Downloads] Unexpected resume HTTP {}", status);
+                        }
+                    }
+                    Err(e) => {
+                        eprintln!("[Mark Downloads] Resume request failed: {}", e);
+                    }
+                }
+            }
+        };
+
+        let mut interrupted_err: Option<String> = None;
 
         loop {
             if cancel_flag.load(Ordering::Relaxed) {
@@ -633,6 +912,8 @@ pub fn start_direct_download<FProgress, FDone>(
             }
 
             if pause_flag.load(Ordering::Relaxed) {
+                let _ = out_file.flush();
+                let paused_at = Instant::now();
                 on_progress(DownloadItemRecord {
                     id: id.clone(),
                     file_name: file_name.clone(),
@@ -653,6 +934,22 @@ pub fn start_direct_download<FProgress, FDone>(
                 if cancel_flag.load(Ordering::Relaxed) {
                     continue;
                 }
+                // If paused long enough that the remote server may have closed the idle socket,
+                // proactively reconnect with HTTP Range at `received`.
+                if paused_at.elapsed() >= Duration::from_secs(10) && received > 0 {
+                    retries = 0;
+                    match try_reconnect(&mut out_file, &mut received, &mut total_bytes, &mut retries) {
+                        Ok(new_reader) => {
+                            reader = new_reader;
+                            bytes_since_reconnect = 0;
+                        }
+                        Err(e) if e == "cancelled" => continue,
+                        Err(e) => {
+                            interrupted_err = Some(e);
+                            break;
+                        }
+                    }
+                }
                 speed_window_start = Instant::now();
                 speed_window_bytes = 0;
                 last_emit = Instant::now();
@@ -660,30 +957,42 @@ pub fn start_direct_download<FProgress, FDone>(
             }
 
             match reader.read(&mut buf) {
-                Ok(0) => break,
+                Ok(0) => {
+                    // If Content-Length is known and we haven't received all bytes yet,
+                    // the stream ended prematurely — resume automatically via Range!
+                    if total_bytes > 0 && received < total_bytes {
+                        eprintln!(
+                            "[Mark Downloads] Premature EOF on {} at {}/{} bytes; resuming...",
+                            file_name, received, total_bytes
+                        );
+                        match try_reconnect(&mut out_file, &mut received, &mut total_bytes, &mut retries) {
+                            Ok(new_reader) => {
+                                reader = new_reader;
+                                bytes_since_reconnect = 0;
+                                speed_window_start = Instant::now();
+                                speed_window_bytes = 0;
+                                continue;
+                            }
+                            Err(e) if e == "cancelled" => continue,
+                            Err(e) => {
+                                interrupted_err = Some(e);
+                                break;
+                            }
+                        }
+                    }
+                    break;
+                }
                 Ok(n) => {
                     if let Err(e) = out_file.write_all(&buf[..n]) {
-                        drop(out_file);
-                        release_download_path(&save_path_str);
-                        eprintln!("[Mark Downloads] Write error: {}", e);
-                        on_done(DownloadItemRecord {
-                            id,
-                            file_name,
-                            received_bytes: received,
-                            total_bytes,
-                            state: "interrupted".to_string(),
-                            is_paused: false,
-                            speed: 0.0,
-                            save_path: save_path_str,
-                            url,
-                            start_time: start_ms,
-                            completed_at: Some(now_millis()),
-                            file_exists: false,
-                        });
-                        return;
+                        interrupted_err = Some(format!("Write error: {}", e));
+                        break;
                     }
                     received += n as i64;
+                    bytes_since_reconnect += n as i64;
                     speed_window_bytes += n as i64;
+                    if bytes_since_reconnect >= STABLE_BYTES_TO_RESET_RETRY {
+                        retries = 0;
+                    }
                     if last_emit.elapsed().as_millis() >= 200 {
                         let secs = speed_window_start.elapsed().as_secs_f64().max(0.1);
                         let speed = speed_window_bytes as f64 / secs;
@@ -709,24 +1018,24 @@ pub fn start_direct_download<FProgress, FDone>(
                     }
                 }
                 Err(e) => {
-                    drop(out_file);
-                    release_download_path(&save_path_str);
-                    eprintln!("[Mark Downloads] Read error: {}", e);
-                    on_done(DownloadItemRecord {
-                        id,
-                        file_name,
-                        received_bytes: received,
-                        total_bytes,
-                        state: "interrupted".to_string(),
-                        is_paused: false,
-                        speed: 0.0,
-                        save_path: save_path_str,
-                        url,
-                        start_time: start_ms,
-                        completed_at: Some(now_millis()),
-                        file_exists: false,
-                    });
-                    return;
+                    eprintln!(
+                        "[Mark Downloads] Read error on {} at {}/{} bytes: {}; resuming...",
+                        file_name, received, total_bytes, e
+                    );
+                    match try_reconnect(&mut out_file, &mut received, &mut total_bytes, &mut retries) {
+                        Ok(new_reader) => {
+                            reader = new_reader;
+                            bytes_since_reconnect = 0;
+                            speed_window_start = Instant::now();
+                            speed_window_bytes = 0;
+                            continue;
+                        }
+                        Err(re) if re == "cancelled" => continue,
+                        Err(re) => {
+                            interrupted_err = Some(re);
+                            break;
+                        }
+                    }
                 }
             }
         }
@@ -734,19 +1043,38 @@ pub fn start_direct_download<FProgress, FDone>(
         let _ = out_file.flush();
         drop(out_file);
         release_download_path(&save_path_str);
-        on_done(DownloadItemRecord {
-            id,
-            file_name,
-            received_bytes: received,
-            total_bytes: if total_bytes > 0 { total_bytes } else { received },
-            state: "completed".to_string(),
-            is_paused: false,
-            speed: 0.0,
-            save_path: save_path_str,
-            url,
-            start_time: start_ms,
-            completed_at: Some(now_millis()),
-            file_exists: true,
-        });
+
+        if let Some(err) = interrupted_err {
+            eprintln!("[Mark Downloads] Download interrupted ({}): {}", file_name, err);
+            on_done(DownloadItemRecord {
+                id,
+                file_name,
+                received_bytes: received,
+                total_bytes,
+                state: "interrupted".to_string(),
+                is_paused: false,
+                speed: 0.0,
+                save_path: save_path_str,
+                url,
+                start_time: start_ms,
+                completed_at: Some(now_millis()),
+                file_exists: false,
+            });
+        } else {
+            on_done(DownloadItemRecord {
+                id,
+                file_name,
+                received_bytes: received,
+                total_bytes: if total_bytes > 0 { total_bytes } else { received },
+                state: "completed".to_string(),
+                is_paused: false,
+                speed: 0.0,
+                save_path: save_path_str,
+                url,
+                start_time: start_ms,
+                completed_at: Some(now_millis()),
+                file_exists: true,
+            });
+        }
     });
 }

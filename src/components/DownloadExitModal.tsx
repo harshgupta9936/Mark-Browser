@@ -1,20 +1,17 @@
 import React, { useEffect, useState } from 'react';
 import { Download, AlertTriangle, ArrowDownToLine, Power } from 'lucide-react';
 import { DownloadItemInfo } from '../types/browser';
+import {
+  calcDownloadPercent,
+  formatDownloadBytes,
+  formatDownloadEta,
+} from './DownloadsManagerContent';
 
 interface DownloadExitModalProps {
   isOpen: boolean;
   initialDownloads: DownloadItemInfo[];
   onContinueDownloading: () => void;
   onQuit: () => void;
-}
-
-function formatBytes(bytes: number): string {
-  if (!bytes || bytes <= 0) return '0 B';
-  const units = ['B', 'KB', 'MB', 'GB'];
-  const i = Math.min(Math.floor(Math.log(bytes) / Math.log(1024)), units.length - 1);
-  const val = bytes / Math.pow(1024, i);
-  return `${val >= 10 || i === 0 ? val.toFixed(0) : val.toFixed(1)} ${units[i]}`;
 }
 
 export const DownloadExitModal: React.FC<DownloadExitModalProps> = ({
@@ -110,8 +107,12 @@ export const DownloadExitModal: React.FC<DownloadExitModalProps> = ({
             {items.map((dl) => {
               const pct =
                 dl.totalBytes > 0
-                  ? Math.min(100, Math.round((dl.receivedBytes / dl.totalBytes) * 100))
+                  ? calcDownloadPercent(dl.receivedBytes, dl.totalBytes)
                   : null;
+              const eta =
+                dl.state !== 'paused'
+                  ? formatDownloadEta(dl.receivedBytes, dl.totalBytes, dl.speed)
+                  : '';
               return (
                 <div key={dl.id} className="space-y-1">
                   <div className="flex items-center justify-between text-xs gap-2">
@@ -119,12 +120,12 @@ export const DownloadExitModal: React.FC<DownloadExitModalProps> = ({
                       <Download className="h-3.5 w-3.5 text-purple-400 shrink-0" />
                       <span className="font-medium text-stone-100 truncate">{dl.fileName}</span>
                     </div>
-                    <span className="text-[11px] text-stone-400 shrink-0">
+                    <span className="text-[11px] text-stone-400 shrink-0 tabular-nums">
                       {dl.state === 'paused'
                         ? 'Paused'
                         : pct !== null
-                          ? `${pct}% (${formatBytes(dl.receivedBytes)} / ${formatBytes(dl.totalBytes)})`
-                          : formatBytes(dl.receivedBytes)}
+                          ? `${pct.toFixed(2)}% (${formatDownloadBytes(dl.receivedBytes)} / ${formatDownloadBytes(dl.totalBytes)})${eta ? ` · ${eta}` : ''}`
+                          : formatDownloadBytes(dl.receivedBytes)}
                     </span>
                   </div>
                   <div className="w-full h-1.5 rounded-full bg-white/[0.08] overflow-hidden">

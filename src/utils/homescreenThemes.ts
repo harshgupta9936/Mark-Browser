@@ -122,6 +122,27 @@ export const HOMESCREEN_THEMES: HomescreenThemePreset[] = [
   }
 ];
 
+export interface QuickLaunchShortcut {
+  id: string;
+  label: string;
+  url: string;
+}
+
+export const DEFAULT_QUICK_LINKS: QuickLaunchShortcut[] = [
+  { id: 'ql-google', label: 'Google', url: 'https://www.google.com' },
+  { id: 'ql-youtube', label: 'YouTube', url: 'https://www.youtube.com' },
+  { id: 'ql-github', label: 'GitHub', url: 'https://github.com' },
+  { id: 'ql-gmail', label: 'Gmail', url: 'https://mail.google.com' },
+  { id: 'ql-wikipedia', label: 'Wikipedia', url: 'https://www.wikipedia.org' }
+];
+
+export function normalizeShortcutUrl(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return '';
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+}
+
 export interface HomescreenPrefs {
   themeId: string;
   customBg: string;
@@ -130,6 +151,7 @@ export interface HomescreenPrefs {
   showClock: boolean;
   greetingText: string;
   showQuickLinks: boolean;
+  quickLinks: QuickLaunchShortcut[];
   cardSurface: 'solid' | 'glass';
 }
 
@@ -141,6 +163,7 @@ export const DEFAULT_HOMESCREEN_PREFS: HomescreenPrefs = {
   showClock: false,
   greetingText: '',
   showQuickLinks: false,
+  quickLinks: DEFAULT_QUICK_LINKS,
   cardSurface: 'solid'
 };
 
@@ -148,7 +171,17 @@ export function loadHomescreenPrefs(): HomescreenPrefs {
   try {
     const raw = localStorage.getItem('mark_homescreen_prefs');
     if (raw) {
-      return { ...DEFAULT_HOMESCREEN_PREFS, ...JSON.parse(raw) };
+      const parsed = JSON.parse(raw);
+      const quickLinks: QuickLaunchShortcut[] = Array.isArray(parsed.quickLinks)
+        ? parsed.quickLinks
+            .filter((item: any) => item && typeof item.label === 'string' && typeof item.url === 'string' && item.url.trim())
+            .map((item: any, idx: number) => ({
+              id: typeof item.id === 'string' && item.id ? item.id : `ql-${idx}-${Date.now()}`,
+              label: item.label.trim() || item.url.trim(),
+              url: normalizeShortcutUrl(item.url)
+            }))
+        : DEFAULT_QUICK_LINKS;
+      return { ...DEFAULT_HOMESCREEN_PREFS, ...parsed, quickLinks };
     }
   } catch {}
   return DEFAULT_HOMESCREEN_PREFS;

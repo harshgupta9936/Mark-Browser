@@ -13,8 +13,11 @@ import { ExtensionsModal } from './components/ExtensionsModal';
 import { DownloadsModal } from './components/DownloadsModal';
 import { DownloadExitModal } from './components/DownloadExitModal';
 import { TabCustomizeModal, TabCustomizeModalState } from './components/TabCustomizeModal';
+import { BookmarksManagerModal } from './components/BookmarksManagerModal';
+import { SelectionContextMenu } from './components/SelectionContextMenu';
 import { AIService } from './services/aiService';
-import { isBookmarked, addBookmark, removeBookmark } from './services/bookmarkService';
+import { clearCachedPdfText, isPdfUrlOrTab } from './services/pdfTextCache';
+import { BOOKMARKS_UPDATED_EVENT, isBookmarked, addBookmark, removeBookmark } from './services/bookmarkService';
 import { isColorLight, getCachedOrPredictedSiteColor, saveSiteColorToCache } from './utils/colorUtils';
 import { loadHomescreenPrefs, resolveHomescreenColors, HomescreenPrefs } from './utils/homescreenThemes';
 
@@ -289,6 +292,7 @@ export const App: React.FC = () => {
   const [isFindInPageOpen, setIsFindInPageOpen] = useState(false);
   const [isExtensionsOpen, setIsExtensionsOpen] = useState(false);
   const [isDownloadsOpen, setIsDownloadsOpen] = useState(false);
+  const [isBookmarksManagerOpen, setIsBookmarksManagerOpen] = useState(false);
   const [tabCustomizeModal, setTabCustomizeModal] = useState<TabCustomizeModalState>({
     isOpen: false,
     mode: 'icon',
@@ -454,24 +458,82 @@ export const App: React.FC = () => {
   };
 
   // Tab Operations
-  const handleNewTab = (rawUrl: string = '') => {
+  const insertTabAfterOpenerSiblings = (prev: Tab[], newTab: Tab, fromOpener: boolean): Tab[] => {
+    if (!fromOpener || !newTab.openerTabId) {
+      return [...prev, newTab];
+    }
+    const openerIdx = prev.findIndex((t) => t.id === newTab.openerTabId);
+    if (openerIdx === -1) {
+      return [...prev, newTab];
+    }
+
+    const family = new Set<string>([newTab.openerTabId]);
+    let insertIdx = openerIdx + 1;
+
+    // If opener is a pinned tab, skip past the rest of the pinned block first
+    if (prev[openerIdx].isPinned) {
+      while (insertIdx < prev.length && prev[insertIdx].isPinned) {
+        insertIdx++;
+      }
+    }
+
+    // Walk past any contiguous tabs opened from the opener (or its descendants):
+    // A, B, C, D, E -> open F from B => A, B, F, C, D, E -> open G from B => A, B, F, G, C, D, E
+    while (
+      insertIdx < prev.length &&
+      prev[insertIdx].openerTabId &&
+      family.has(prev[insertIdx].openerTabId!)
+    ) {
+      family.add(prev[insertIdx].id);
+      insertIdx++;
+    }
+
+    const next = prev.slice();
+    next.splice(insertIdx, 0, newTab);
+    return next;
+  };
+
+  const handleReorderTab = (
+    sourceId: string,
+    targetId: string,
+    position: 'before' | 'after'
+  ) => {
+    if (!sourceId || !targetId || sourceId === targetId) return;
+    setTabs((prev) => {
+      const sourceIdx = prev.findIndex((t) => t.id === sourceId);
+      const targetIdx = prev.findIndex((t) => t.id === targetId);
+      if (sourceIdx === -1 || targetIdx === -1) return prev;
+      if (Boolean(prev[sourceIdx].isPinned) !== Boolean(prev[targetIdx].isPinned)) {
+        return prev;
+      }
+      const next = prev.slice();
+      const [moved] = next.splice(sourceIdx, 1);
+      let newTargetIdx = next.findIndex((t) => t.id === targetId);
+      if (newTargetIdx === -1) return prev;
+      if (position === 'after') newTargetIdx += 1;
+      next.splice(newTargetIdx, 0, moved);
+      return next;
+    });
+  };
+
+  const handleNewTab = (rawUrl: string = '', fromOpener: boolean = false) => {
     if (!rawUrl && window.electronAPI?.getNewTabOverrideUrl) {
       window.electronAPI
         .getNewTabOverrideUrl()
         .then((overrideUrl) => {
           if (overrideUrl) {
-            executeCreateTab(overrideUrl);
+            executeCreateTab(overrideUrl, false);
           } else {
-            executeCreateTab('');
+            executeCreateTab('', false);
           }
         })
-        .catch(() => executeCreateTab(''));
+        .catch(() => executeCreateTab('', false));
       return;
     }
-    executeCreateTab(rawUrl);
+    executeCreateTab(rawUrl, fromOpener);
   };
 
-  const executeCreateTab = (rawUrl: string = '') => {
+  const executeCreateTab = (rawUrl: string = '', fromOpener: boolean = false) => {
     let url = rawUrl;
     if (/^[a-zA-Z]:[/\\]/.test(url)) {
       url = 'file:///' + url.replace(/\\/g, '/');
@@ -486,7 +548,8 @@ export const App: React.FC = () => {
     const isPdfDoc =
       url === 'mark://pdf' ||
       url.toLowerCase().includes('.pdf') ||
-      url.toLowerCase().includes('application/pdf');
+      url.toLowerCase().includes('application/pdf') ||
+      url.toLowerCase().startsWith('blob:');
 
     const isInternalSettings = url.startsWith('mark://settings') || url.startsWith('about:settings');
     const isInternalHistory = url === 'mark://history' || url === 'about:history';
@@ -546,11 +609,15 @@ export const App: React.FC = () => {
       return;
     }
 
+    const openerId = isSplitActiveRef.current && activeSplitPaneRef.current === 'right'
+      ? (splitTabIdRef.current || activeTabIdRef.current || undefined)
+      : (activeTabIdRef.current || undefined);
+
     const newId = `tab-${now}`;
     const newTab: Tab = {
       id: newId,
       url: url,
-      openerTabId: activeTabIdRef.current || undefined,
+      openerTabId: openerId,
       themeColor: isInternalSettings || isInternalHistory ? '#0d0c11' : predictedColor,
       title: tabTitle,
       isPinned: false,
@@ -561,7 +628,7 @@ export const App: React.FC = () => {
       canGoForward: false,
       lastActive: now
     };
-    setTabs((prev) => [...prev, newTab]);
+    setTabs((prev) => insertTabAfterOpenerSiblings(prev, newTab, fromOpener));
 
     // When in split screen, open new tab strictly in the currently active pane!
     if (isSplitActiveRef.current) {
@@ -591,6 +658,7 @@ export const App: React.FC = () => {
     }
 
     window.markAPI?.closeTab?.(idToClose);
+    clearCachedPdfText(idToClose);
     tabFocusHistoryRef.current = tabFocusHistoryRef.current.filter((id) => id !== idToClose);
 
     const pickNextFocusId = (openCandidates: Tab[], unpinnedCandidates: Tab[]): string => {
@@ -1081,18 +1149,56 @@ export const App: React.FC = () => {
     );
   };
 
+  useEffect(() => {
+    const syncBm = () => setBookmarkVersion((v) => v + 1);
+    window.addEventListener(BOOKMARKS_UPDATED_EVENT, syncBm);
+    window.addEventListener('storage', syncBm);
+    return () => {
+      window.removeEventListener(BOOKMARKS_UPDATED_EVENT, syncBm);
+      window.removeEventListener('storage', syncBm);
+    };
+  }, []);
+
   const handleAddToBookmarks = (tabId: string) => {
     const target = tabs.find((t) => t.id === tabId);
     if (target && target.url && target.url !== 'about:blank' && !target.url.startsWith('mark://')) {
-      addBookmark({
-        title: target.customTitle || target.title || target.url,
-        url: target.url,
-        favicon: target.favicon
-      });
-      window.dispatchEvent(new Event('storage'));
+      if (isBookmarked(target.url)) {
+        removeBookmark(target.url);
+      } else {
+        addBookmark({
+          title: target.customTitle || target.title || target.url,
+          url: target.url,
+          favicon: target.favicon
+        });
+      }
       setBookmarkVersion((v) => v + 1);
     }
   };
+
+  const handleSearchSelection = (query: string) => {
+    const trimmed = query.trim();
+    if (!trimmed) return;
+    const engine = settings.searchEngine || 'google';
+    const searchUrl =
+      engine === 'duckduckgo'
+        ? `https://duckduckgo.com/?q=${encodeURIComponent(trimmed)}`
+        : engine === 'bing'
+        ? `https://www.bing.com/search?q=${encodeURIComponent(trimmed)}`
+        : `https://www.google.com/search?q=${encodeURIComponent(trimmed)}`;
+    handleNewTab(searchUrl, true);
+  };
+
+  const handleSearchSelectionRef = useRef(handleSearchSelection);
+  handleSearchSelectionRef.current = handleSearchSelection;
+
+  useEffect(() => {
+    const unsub = window.markAPI?.onSearchSelection?.((text: string) => {
+      handleSearchSelectionRef.current(text);
+    });
+    return () => {
+      unsub?.();
+    };
+  }, []);
 
   const handleCloseOtherTabs = (tabId: string) => {
     const closed = tabs.filter((t) => !t.isPinned && t.id !== tabId && t.url && t.url !== 'about:blank');
@@ -1191,10 +1297,15 @@ export const App: React.FC = () => {
         e.preventDefault();
         openOrSwitchInternalTab('mark://history', 'History');
       }
-      // Ctrl + F: Toggle Find in Page
+      // Ctrl + F: Toggle Find in Page (let PDFStudio handle Ctrl+F on PDF tabs)
       else if ((e.ctrlKey || e.metaKey) && (e.key === 'f' || e.key === 'F')) {
         e.preventDefault();
-        setIsFindInPageOpen((prev) => !prev);
+        const curTab = tabsRef.current.find((t) => t.id === activeTabIdRef.current);
+        if (curTab && isPdfUrlOrTab(curTab)) {
+          window.dispatchEvent(new CustomEvent('mark:pdf-find'));
+        } else {
+          setIsFindInPageOpen((prev) => !prev);
+        }
       }
       // Ctrl + Shift + Delete: Clear Browsing Data
       else if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === 'Delete' || e.key === 'Del')) {
@@ -1317,6 +1428,7 @@ export const App: React.FC = () => {
     let appWheelAccum = 0;
     let appWheelTimeout: any = null;
     const handleWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) return;
       if (Math.abs(e.deltaX) > Math.abs(e.deltaY) * 1.1) {
         appWheelAccum += e.deltaX;
         if (appWheelTimeout) clearTimeout(appWheelTimeout);
@@ -1410,9 +1522,28 @@ export const App: React.FC = () => {
       setActiveDownloadsCount(activeIds.size);
     });
 
+    const unsubDownloadTab = window.markAPI?.onDownloadTabStarted?.((dlTabId) => {
+      if (!dlTabId) return;
+      const target = tabsRef.current.find((t) => t.id === dlTabId);
+      // Auto-close blank transient "Loading..." popup tabs opened solely to trigger a download
+      // (Rust keeps the hidden WebView alive until the download completes).
+      if (
+        target &&
+        !target.isPinned &&
+        !target.canGoBack &&
+        !target.canGoForward &&
+        !target.isAtHomePage &&
+        (!target.title || target.title === 'Loading...' || target.title === 'New Tab') &&
+        tabsRef.current.length > 1
+      ) {
+        handleCloseTabRef.current(dlTabId);
+      }
+    });
+
     return () => {
       if (unsubProgress) unsubProgress();
       if (unsubComplete) unsubComplete();
+      if (unsubDownloadTab) unsubDownloadTab();
     };
   }, []);
 
@@ -1424,7 +1555,7 @@ export const App: React.FC = () => {
     if (window.electronAPI?.onOpenNewTab) {
       const unsubscribe = window.electronAPI.onOpenNewTab((url: string) => {
         if (url && typeof url === 'string' && url !== 'about:blank') {
-          handleNewTabRef.current(url);
+          handleNewTabRef.current(url, true);
         }
       });
       return () => unsubscribe();
@@ -1433,7 +1564,12 @@ export const App: React.FC = () => {
 
   // Global Drag and Drop Listener for PDF and Document files dropped anywhere onto the browser
   useEffect(() => {
+    const hasDraggedFiles = (e: DragEvent) =>
+      Boolean(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
+
     const handleWindowDragOver = (e: DragEvent) => {
+      // Only intercept OS file drags so internal drag-and-drop (tabs, PDF pages) works freely
+      if (!hasDraggedFiles(e)) return;
       e.preventDefault();
       e.stopPropagation();
       if (e.dataTransfer) {
@@ -1442,6 +1578,7 @@ export const App: React.FC = () => {
     };
 
     const handleWindowDrop = (e: DragEvent) => {
+      if (!hasDraggedFiles(e)) return;
       e.preventDefault();
       e.stopPropagation();
       if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length > 0) {
@@ -1531,6 +1668,7 @@ export const App: React.FC = () => {
           onAddToBookmarks={handleAddToBookmarks}
           onCloseOtherTabs={handleCloseOtherTabs}
           onCloseTabsBelow={handleCloseTabsBelow}
+          onReorderTab={handleReorderTab}
         />
       )}
 
@@ -1580,7 +1718,13 @@ export const App: React.FC = () => {
               openOrSwitchInternalTab('mark://history', 'History');
             }}
             onOpenClearData={() => setIsClearDataOpen(true)}
-            onFindInPage={() => setIsFindInPageOpen(true)}
+            onFindInPage={() => {
+              if (activeTab && isPdfUrlOrTab(activeTab)) {
+                window.dispatchEvent(new CustomEvent('mark:pdf-find'));
+              } else {
+                setIsFindInPageOpen(true);
+              }
+            }}
             onOpenQR={() => setIsQRCodeOpen(true)}
             onInstallPWA={() => {
               if (activeTab?.url && window.electronAPI?.installPageAsApp) {
@@ -1613,6 +1757,7 @@ export const App: React.FC = () => {
             onOpenExtensions={handleOpenExtensions}
             onOpenWebStore={handleNewTab}
             onOpenDownloads={() => setIsDownloadsOpen(true)}
+            onManageBookmarks={() => setIsBookmarksManagerOpen(true)}
             activeDownloadsCount={activeDownloadsCount}
           />
 
@@ -1622,6 +1767,7 @@ export const App: React.FC = () => {
               isVisible={isBookmarksBarVisible}
               onNavigate={handleNavigate}
               onClose={() => setIsBookmarksBarVisible(false)}
+              onManage={() => setIsBookmarksManagerOpen(true)}
             />
           )}
 
@@ -1696,7 +1842,7 @@ export const App: React.FC = () => {
               onSwapSplitPanes={handleSwapSplitPanes}
               onSelectTab={handleSelectTab}
               onUpdateTab={handleUpdateTab}
-              onNewTabWithUrl={handleNewTab}
+              onNewTabWithUrl={(url) => handleNewTab(url, true)}
               onOpenOmnibar={() => setIsOmnibarOpen(true)}
               onAskAI={handleAskAI}
               navTrigger={navTrigger}
@@ -1768,6 +1914,7 @@ export const App: React.FC = () => {
       <DownloadsModal
         isOpen={isDownloadsOpen}
         onClose={() => setIsDownloadsOpen(false)}
+        onOpenFullDownloads={() => openOrSwitchInternalTab('mark://settings?section=downloads', 'Settings')}
       />
 
       {/* 9. Tab Customize Modal (Rename & Change Icon without blocking window.prompt) */}
@@ -1776,6 +1923,19 @@ export const App: React.FC = () => {
         onClose={() => setTabCustomizeModal((prev) => ({ ...prev, isOpen: false }))}
         onSave={handleSaveTabCustomize}
       />
+
+      {/* 9b. Bookmarks Manager Modal */}
+      <BookmarksManagerModal
+        isOpen={isBookmarksManagerOpen}
+        onClose={() => setIsBookmarksManagerOpen(false)}
+        onNavigate={handleNavigate}
+        onOpenInNewTab={(url) => handleNewTab(url, true)}
+        isBookmarksBarVisible={isBookmarksBarVisible}
+        onToggleBookmarksBar={() => setIsBookmarksBarVisible((prev) => !prev)}
+      />
+
+      {/* 9c. Browser-wide Selection Right-Click Menu (Copy & Web Search) */}
+      <SelectionContextMenu onSearchSelection={handleSearchSelection} />
 
       {/* 10. Active Download Exit Confirmation Modal */}
       <DownloadExitModal

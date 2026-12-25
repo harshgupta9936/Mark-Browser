@@ -42,7 +42,7 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     ICoreWebView2, ICoreWebView2CookieList, ICoreWebView2CookieManager,
     ICoreWebView2DownloadOperation, ICoreWebView2Environment, ICoreWebView2Profile2,
     ICoreWebView2Profile3, ICoreWebView2Profile5, ICoreWebView2Profile6, ICoreWebView2Profile7,
-    ICoreWebView2Settings4, ICoreWebView2_13, ICoreWebView2_16, ICoreWebView2_19,
+    ICoreWebView2Settings4, ICoreWebView2Settings5, ICoreWebView2_13, ICoreWebView2_16, ICoreWebView2_19,
     ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_7, ICoreWebView2_8,
     COREWEBVIEW2_BROWSING_DATA_KINDS,
     COREWEBVIEW2_BROWSING_DATA_KINDS_ALL_DOM_STORAGE,
@@ -189,6 +189,7 @@ enum UserEvent {
     DismissCrashRecovery,
     InstallPageAsApp { url: String, title: String },
     CopyToClipboard(String),
+    ReadClipboardText { request_id: String },
     FindInPage { text: String, forward: bool, find_next: bool },
     StopFindInPage,
     FoundInPage { active: i32, total: i32 },
@@ -202,6 +203,10 @@ enum UserEvent {
     TriggerPiP { tab_id: Option<String> },
     GetDownloads,
     StartDownload { url: String },
+    SavePdfDownload { request_id: String, file_name: String, base64_data: String },
+    FetchRemotePdf { request_id: String, url: String },
+    FetchRemotePdfFinished { request_id: String, result: serde_json::Value },
+    SearchSelection { text: String },
     PauseDownload { id: String },
     ResumeDownload { id: String },
     CancelDownload { id: String },
@@ -368,6 +373,10 @@ struct IpcMessage {
     config: Option<serde_json::Value>,
     #[serde(default)]
     payload: Option<serde_json::Value>,
+    #[serde(default, rename = "fileName")]
+    file_name: Option<String>,
+    #[serde(default, rename = "base64Data")]
+    base64_data: Option<String>,
 }
 
 fn get_mime_type(path: &Path) -> &'static str {
@@ -1328,6 +1337,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = ipc_proxy.send_event(UserEvent::CopyToClipboard(text));
                     }
                 }
+                "ReadClipboardText" => {
+                    let request_id = msg.request_id.unwrap_or_default();
+                    let _ = ipc_proxy.send_event(UserEvent::ReadClipboardText { request_id });
+                }
                 "FindInPage" => {
                     let text = msg.text.unwrap_or_default();
                     let forward = msg.forward.unwrap_or(true);
@@ -1409,6 +1422,21 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 }
                 "GetDownloads" => {
                     let _ = ipc_proxy.send_event(UserEvent::GetDownloads);
+                }
+                "SavePdfDownload" => {
+                    let request_id = msg.request_id.unwrap_or_default();
+                    let file_name = msg.file_name.unwrap_or_else(|| "document.pdf".to_string());
+                    let base64_data = msg.base64_data.unwrap_or_default();
+                    let _ = ipc_proxy.send_event(UserEvent::SavePdfDownload {
+                        request_id,
+                        file_name,
+                        base64_data,
+                    });
+                }
+                "FetchRemotePdf" => {
+                    let request_id = msg.request_id.unwrap_or_default();
+                    let url = msg.url.unwrap_or_default();
+                    let _ = ipc_proxy.send_event(UserEvent::FetchRemotePdf { request_id, url });
                 }
                 "StartDownload" => {
                     if let Some(url) = msg.url {
@@ -1879,10 +1907,67 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         try { cb(item); } catch {}
                     }
                 },
+                __downloadTabStartedListeners: new Set(),
+                onDownloadTabStarted: (cb) => {
+                    api.__downloadTabStartedListeners.add(cb);
+                    return () => api.__downloadTabStartedListeners.delete(cb);
+                },
+                __onDownloadTabStarted: (tabId) => {
+                    for (const cb of api.__downloadTabStartedListeners) {
+                        try { cb(tabId); } catch {}
+                    }
+                },
                 startDownload: async (url) => {
                     if (!url) return false;
                     window.ipc.postMessage(JSON.stringify({ action: 'StartDownload', url }));
                     return true;
+                },
+                __pdfSavePending: new Map(),
+                __pdfSaveCounter: 0,
+                savePdfDownload: (fileName, base64Data) => new Promise((resolve) => {
+                    const requestId = `pdfsave-${Date.now()}-${++api.__pdfSaveCounter}`;
+                    const timer = setTimeout(() => {
+                        api.__pdfSavePending.delete(requestId);
+                        resolve({ ok: false, error: 'Save timed out' });
+                    }, 30000);
+                    api.__pdfSavePending.set(requestId, { resolve, timer });
+                    window.ipc.postMessage(JSON.stringify({
+                        action: 'SavePdfDownload',
+                        requestId,
+                        fileName,
+                        base64Data
+                    }));
+                }),
+                __onPdfSaveResult: (requestId, res) => {
+                    const entry = api.__pdfSavePending.get(requestId);
+                    if (entry) {
+                        clearTimeout(entry.timer);
+                        api.__pdfSavePending.delete(requestId);
+                        try { entry.resolve(res); } catch {}
+                    }
+                },
+                __pdfFetchPending: new Map(),
+                __pdfFetchCounter: 0,
+                fetchRemotePdf: (url) => new Promise((resolve) => {
+                    const requestId = `pdffetch-${Date.now()}-${++api.__pdfFetchCounter}`;
+                    const timer = setTimeout(() => {
+                        api.__pdfFetchPending.delete(requestId);
+                        resolve({ ok: false, error: 'Fetching PDF timed out' });
+                    }, 65000);
+                    api.__pdfFetchPending.set(requestId, { resolve, timer });
+                    window.ipc.postMessage(JSON.stringify({
+                        action: 'FetchRemotePdf',
+                        requestId,
+                        url
+                    }));
+                }),
+                __onPdfFetchResult: (requestId, res) => {
+                    const entry = api.__pdfFetchPending.get(requestId);
+                    if (entry) {
+                        clearTimeout(entry.timer);
+                        api.__pdfFetchPending.delete(requestId);
+                        try { entry.resolve(res); } catch {}
+                    }
                 },
                 pauseDownload: async (id) => {
                     window.ipc.postMessage(JSON.stringify({ action: 'PauseDownload', id }));
@@ -2071,6 +2156,35 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 __onTabSleepChanged: (tabId, isSleeping) => {
                     for (const cb of api.__tabSleepListeners) {
                         try { cb(tabId, !!isSleeping); } catch {}
+                    }
+                },
+                __searchSelectionListeners: new Set(),
+                onSearchSelection: (cb) => {
+                    api.__searchSelectionListeners.add(cb);
+                    return () => api.__searchSelectionListeners.delete(cb);
+                },
+                __onSearchSelection: (text) => {
+                    for (const cb of api.__searchSelectionListeners) {
+                        try { cb(text); } catch {}
+                    }
+                },
+                __clipReadPending: new Map(),
+                __clipReadCounter: 0,
+                readClipboardText: () => new Promise((resolve) => {
+                    const requestId = `clip-${Date.now()}-${++api.__clipReadCounter}`;
+                    const timer = setTimeout(() => {
+                        api.__clipReadPending.delete(requestId);
+                        resolve('');
+                    }, 1500);
+                    api.__clipReadPending.set(requestId, { resolve, timer });
+                    window.ipc.postMessage(JSON.stringify({ action: 'ReadClipboardText', requestId }));
+                }),
+                __onClipboardText: (requestId, text) => {
+                    const entry = api.__clipReadPending.get(requestId);
+                    if (entry) {
+                        clearTimeout(entry.timer);
+                        api.__clipReadPending.delete(requestId);
+                        try { entry.resolve(typeof text === 'string' ? text : ''); } catch {}
                     }
                 },
                 getNewTabOverrideUrl: async () => null,
@@ -2462,6 +2576,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let browser_prefs_state = Rc::new(RefCell::new(site_prefs::BrowserPrefs::load()));
     let ui_webview = ui_builder.build(&window)?;
+    unsafe {
+        if let Ok(settings) = ui_webview.webview().Settings() {
+            if let Ok(settings5) = settings.cast::<ICoreWebView2Settings5>() {
+                // Disable compositor pinch-zoom on the UI shell so two-finger trackpad pinch
+                // events reach PDF Studio (and never awkwardly zoom the whole browser chrome).
+                let _ = settings5.SetIsPinchZoomEnabled(false);
+            }
+        }
+    }
     apply_tracking_prevention(&ui_webview, &shields_state.borrow());
     apply_password_autosave(&ui_webview, is_incognito, &browser_prefs_state.borrow());
     {
@@ -2501,6 +2624,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         size: wry::dpi::Size::Logical(wry::dpi::LogicalSize::new(1440.0 - 224.0, 920.0 - 44.0)),
     };
     let mut tab_webviews: HashMap<String, WebView> = HashMap::new();
+    let mut detached_download_webviews: HashMap<String, WebView> = HashMap::new();
     let mut tab_hidden_since: HashMap<String, std::time::Instant> = HashMap::new();
     let mut suspended_tabs: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut audible_tabs: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -2865,6 +2989,114 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             window.addEventListener('mouseup', handleChildMouseNav, true);
             window.addEventListener('pointerup', handleChildMouseNav, true);
             window.addEventListener('auxclick', handleChildMouseNav, true);
+
+            // Browser-wide selection right-click overlay menu (Copy & Web Search) inside Shadow DOM
+            (() => {
+                let hostEl = null;
+                let closeFn = null;
+                const removeMenu = () => {
+                    if (hostEl && hostEl.parentNode) hostEl.parentNode.removeChild(hostEl);
+                    hostEl = null;
+                    closeFn = null;
+                };
+                const getSelectedText = (target) => {
+                    try {
+                        if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) {
+                            const s = target.selectionStart, e = target.selectionEnd;
+                            if (typeof s === 'number' && typeof e === 'number' && e > s) {
+                                return target.value.slice(s, e).trim();
+                            }
+                        }
+                        const sel = window.getSelection();
+                        if (sel && !sel.isCollapsed) return sel.toString().trim();
+                    } catch {}
+                    return '';
+                };
+                const showMenu = (x, y, text) => {
+                    removeMenu();
+                    hostEl = document.createElement('div');
+                    hostEl.style.cssText = 'position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
+                    const shadow = hostEl.attachShadow({ mode: 'closed' });
+                    const preview = text.length > 24 ? text.slice(0, 24) + '\u2026' : text;
+                    const menu = document.createElement('div');
+                    menu.style.cssText = [
+                        'position:fixed',
+                        'pointer-events:auto',
+                        'min-width:196px',
+                        'max-width:260px',
+                        'background:rgba(26,24,28,0.96)',
+                        'backdrop-filter:blur(16px)',
+                        'border:1px solid rgba(255,255,255,0.14)',
+                        'border-radius:12px',
+                        'padding:6px',
+                        'box-shadow:0 18px 42px rgba(0,0,0,0.65)',
+                        'font-family:system-ui,-apple-system,Segoe UI,sans-serif',
+                        'font-size:12px',
+                        'color:rgb(231,229,228)',
+                        'user-select:none',
+                        'left:' + Math.max(8, Math.min(x, window.innerWidth - 220)) + 'px',
+                        'top:' + Math.max(8, Math.min(y, window.innerHeight - 96)) + 'px'
+                    ].join(';');
+
+                    const makeBtn = (iconSvg, labelHtml, onClick) => {
+                        const b = document.createElement('button');
+                        b.type = 'button';
+                        b.style.cssText = 'width:100%;display:flex;align-items:center;gap:10px;padding:7px 10px;border:0;border-radius:8px;background:transparent;color:rgb(231,229,228);cursor:pointer;text-align:left;font:inherit;';
+                        b.innerHTML = iconSvg + '<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1;">' + labelHtml + '</span>';
+                        b.onmouseenter = () => { b.style.background = 'rgba(255,255,255,0.10)'; b.style.color = 'rgb(255,255,255)'; };
+                        b.onmouseleave = () => { b.style.background = 'transparent'; b.style.color = 'rgb(231,229,228)'; };
+                        b.onmousedown = (ev) => { ev.stopPropagation(); };
+                        b.onclick = (ev) => { ev.preventDefault(); ev.stopPropagation(); removeMenu(); onClick(); };
+                        return b;
+                    };
+
+                    const copySvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="rgb(192,132,252)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>';
+                    const searchSvg = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="rgb(56,189,248)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>';
+                    const safePreview = preview.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+
+                    menu.appendChild(makeBtn(copySvg, '<strong style="font-weight:500">Copy</strong>', () => {
+                        try {
+                            if (navigator.clipboard && navigator.clipboard.writeText) {
+                                navigator.clipboard.writeText(text).catch(() => { document.execCommand('copy'); });
+                            } else {
+                                document.execCommand('copy');
+                            }
+                        } catch {}
+                    }));
+                    menu.appendChild(makeBtn(searchSvg, 'Web search <span style="color:rgb(168,162,158)">\u201c' + safePreview + '\u201d</span>', () => {
+                        try {
+                            if (window.ipc) {
+                                window.ipc.postMessage(JSON.stringify({ action: 'SearchSelection', text }));
+                            }
+                        } catch {}
+                    }));
+
+                    shadow.appendChild(menu);
+                    (document.body || document.documentElement).appendChild(hostEl);
+                    closeFn = removeMenu;
+                };
+
+                window.addEventListener('contextmenu', (e) => {
+                    const selected = getSelectedText(e.target);
+                    if (!selected) {
+                        if (closeFn) closeFn();
+                        return;
+                    }
+                    e.preventDefault();
+                    e.stopPropagation();
+                    showMenu(e.clientX, e.clientY, selected);
+                }, true);
+                window.addEventListener('mousedown', (e) => {
+                    if (closeFn && (!hostEl || !e.composedPath().includes(hostEl))) {
+                        closeFn();
+                    }
+                }, true);
+                window.addEventListener('keydown', (e) => {
+                    if (e.key === 'Escape' && closeFn) closeFn();
+                }, true);
+                window.addEventListener('scroll', () => { if (closeFn) closeFn(); }, true);
+                window.addEventListener('resize', () => { if (closeFn) closeFn(); });
+            })();
             window.addEventListener('keydown', (e) => {
                 const t = e.target;
                 const isInput = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
@@ -3171,6 +3403,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     } else if msg.action == "TriggerExtensionShortcut" {
                         if let Some(shortcut) = msg.shortcut {
                             let _ = proxy_4.send_event(UserEvent::TriggerExtensionShortcut { shortcut });
+                        }
+                    } else if msg.action == "SearchSelection" {
+                        if let Some(text) = msg.text {
+                            let _ = proxy_4.send_event(UserEvent::SearchSelection { text });
                         }
                     }
                 }
@@ -4311,6 +4547,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     visible_panes.retain(|(pid, _)| pid != &tab_id);
                     if let Some(wv) = tab_webviews.remove(&tab_id) {
                         let _ = wv.set_visible(false);
+                        let owns_active_dl = active_downloads
+                            .values()
+                            .any(|e| e.owner_tab_id.as_deref() == Some(tab_id.as_str()));
+                        if owns_active_dl {
+                            // Keep this hidden WebView alive until its active download completes
+                            detached_download_webviews.insert(tab_id.clone(), wv);
+                        }
                     }
                     is_content_visible = !visible_panes.is_empty();
                     apply_zorder_and_rgn(
@@ -6167,6 +6410,39 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
+                UserEvent::ReadClipboardText { request_id } => {
+                    use windows_sys::Win32::System::DataExchange::{
+                        CloseClipboard, GetClipboardData, OpenClipboard,
+                    };
+                    use windows_sys::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+                    let mut text = String::new();
+                    unsafe {
+                        if OpenClipboard(0) != 0 {
+                            // CF_UNICODETEXT = 13
+                            let handle = GetClipboardData(13);
+                            if handle != 0 {
+                                let ptr = GlobalLock(handle as _) as *const u16;
+                                if !ptr.is_null() {
+                                    let mut len = 0usize;
+                                    while *ptr.add(len) != 0 && len < 262_144 {
+                                        len += 1;
+                                    }
+                                    let slice = std::slice::from_raw_parts(ptr, len);
+                                    text = String::from_utf16_lossy(slice);
+                                    let _ = GlobalUnlock(handle as _);
+                                }
+                            }
+                            CloseClipboard();
+                        }
+                    }
+                    let id_json = serde_json::to_string(&request_id).unwrap_or_else(|_| "\"\"".to_string());
+                    let txt_json = serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".to_string());
+                    let js = format!(
+                        "if (window.markAPI && window.markAPI.__onClipboardText) {{ window.markAPI.__onClipboardText({}, {}); }}",
+                        id_json, txt_json
+                    );
+                    let _ = ui_webview.evaluate_script(&js);
+                }
                 UserEvent::FindInPage { text, forward, find_next } => {
                     if let Some(wv) = tab_webviews.get(&active_tab_id) {
                         let escaped = escape_js(&text);
@@ -6772,6 +7048,81 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     );
                     let _ = ui_webview.evaluate_script(&js);
                 }
+                UserEvent::SavePdfDownload { request_id, file_name, base64_data } => {
+                    let ask = ask_save_path.load(std::sync::atomic::Ordering::Relaxed);
+                    let res_json = match downloads::save_bytes_download(&file_name, &base64_data, ask) {
+                        Ok(Some(rec)) => {
+                            download_history.retain(|h| h.id != rec.id);
+                            download_history.insert(0, rec.clone());
+                            if download_history.len() > 200 {
+                                download_history.truncate(200);
+                            }
+                            if !is_incognito {
+                                downloads::save_history(&download_history);
+                            }
+                            if let Ok(json) = serde_json::to_string(&rec) {
+                                let js_dl = format!(
+                                    "if (window.markAPI && window.markAPI.__onDownloadComplete) {{ window.markAPI.__onDownloadComplete({}); }}",
+                                    json
+                                );
+                                let _ = ui_webview.evaluate_script(&js_dl);
+                            }
+                            serde_json::json!({
+                                "ok": true,
+                                "fileName": rec.file_name,
+                                "savePath": rec.save_path
+                            })
+                        }
+                        Ok(None) => serde_json::json!({
+                            "ok": false,
+                            "cancelled": true
+                        }),
+                        Err(e) => serde_json::json!({
+                            "ok": false,
+                            "error": e
+                        }),
+                    };
+                    let id_json = serde_json::to_string(&request_id).unwrap_or_else(|_| "\"\"".to_string());
+                    let js = format!(
+                        "if (window.markAPI && window.markAPI.__onPdfSaveResult) {{ window.markAPI.__onPdfSaveResult({}, {}); }}",
+                        id_json, res_json
+                    );
+                    let _ = ui_webview.evaluate_script(&js);
+                }
+                UserEvent::SearchSelection { text } => {
+                    let text_json = serde_json::to_string(&text).unwrap_or_else(|_| "\"\"".to_string());
+                    let js = format!(
+                        "if (window.markAPI && window.markAPI.__onSearchSelection) {{ window.markAPI.__onSearchSelection({}); }}",
+                        text_json
+                    );
+                    let _ = ui_webview.evaluate_script(&js);
+                }
+                UserEvent::FetchRemotePdf { request_id, url } => {
+                    let proxy_pdf = proxy.clone();
+                    std::thread::spawn(move || {
+                        let result = match downloads::fetch_remote_pdf_base64(&url) {
+                            Ok((base64_data, file_name)) => serde_json::json!({
+                                "ok": true,
+                                "base64Data": base64_data,
+                                "fileName": file_name
+                            }),
+                            Err(e) => serde_json::json!({
+                                "ok": false,
+                                "error": e
+                            }),
+                        };
+                        let _ = proxy_pdf.send_event(UserEvent::FetchRemotePdfFinished { request_id, result });
+                    });
+                }
+                UserEvent::FetchRemotePdfFinished { request_id, result } => {
+                    let id_json = serde_json::to_string(&request_id).unwrap_or_else(|_| "\"\"".to_string());
+                    let res_json = serde_json::to_string(&result).unwrap_or_else(|_| "{\"ok\":false,\"error\":\"Serialization error\"}".to_string());
+                    let js = format!(
+                        "if (window.markAPI && window.markAPI.__onPdfFetchResult) {{ window.markAPI.__onPdfFetchResult({}, {}); }}",
+                        id_json, res_json
+                    );
+                    let _ = ui_webview.evaluate_script(&js);
+                }
                 UserEvent::StartDownload { url } => {
                     let clean_url = url.trim().to_string();
                     if clean_url.starts_with("http://") || clean_url.starts_with("https://") {
@@ -6977,8 +7328,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                     let escaped_id = escape_js(&tab_id);
                     let js_tab = format!(
-                        "if (window.markAPI && window.markAPI.__onTabUpdate) {{ window.markAPI.__onTabUpdate('{}', {{ isLoading: false }}); }}",
-                        escaped_id
+                        "if (window.markAPI && window.markAPI.__onTabUpdate) {{ window.markAPI.__onTabUpdate('{}', {{ isLoading: false }}); }} if (window.markAPI && window.markAPI.__onDownloadTabStarted) {{ window.markAPI.__onDownloadTabStarted('{}'); }}",
+                        escaped_id, escaped_id
                     );
                     let _ = ui_webview.evaluate_script(&js_tab);
                 }
@@ -7096,6 +7447,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                     json
                                 );
                                 let _ = ui_webview.evaluate_script(&js);
+                            }
+                            // Clean up detached hidden download WebView once no active downloads remain for it
+                            if let Some(owner_id) = entry.owner_tab_id.as_deref() {
+                                let still_active = active_downloads
+                                    .values()
+                                    .any(|e| e.owner_tab_id.as_deref() == Some(owner_id));
+                                if !still_active {
+                                    detached_download_webviews.remove(owner_id);
+                                }
                             }
                         }
                     }

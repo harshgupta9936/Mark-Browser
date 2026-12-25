@@ -40,7 +40,7 @@ import {
   Palette
 } from 'lucide-react';
 import { ExtensionItem, HistoryItem } from '../types/browser';
-import { BookmarkItem, getBookmarks } from '../services/bookmarkService';
+import { BookmarkItem, BOOKMARKS_UPDATED_EVENT, getBookmarks, removeBookmark } from '../services/bookmarkService';
 import { resolveNavigationUrl } from '../services/urlResolver';
 import { NowPlayingPopover } from './NowPlayingPopover';
 import { SiteInfoPopover } from './SiteInfoPopover';
@@ -78,6 +78,7 @@ interface TopBarProps {
   onOpenExtensions?: () => void;
   onOpenWebStore?: (url: string) => void;
   onOpenDownloads?: () => void;
+  onManageBookmarks?: () => void;
   activeDownloadsCount?: number;
   onOpenHistory?: () => void;
   onOpenClearData?: () => void;
@@ -121,6 +122,7 @@ export const TopBar: React.FC<TopBarProps> = ({
   onOpenExtensions,
   onOpenWebStore,
   onOpenDownloads,
+  onManageBookmarks,
   activeDownloadsCount = 0,
   onOpenHistory,
   onOpenClearData,
@@ -279,17 +281,20 @@ export const TopBar: React.FC<TopBarProps> = ({
     };
   }, []);
 
-  // Sync bookmarks and history whenever tools dropdown is opened
+  // Sync bookmarks and history whenever tools dropdown is opened or bookmarks change
   useEffect(() => {
+    const syncBm = () => setAllBookmarks(getBookmarks());
     if (isToolsOpen) {
       setActiveSubmenu('none');
-      setAllBookmarks(getBookmarks());
+      syncBm();
       if (window.electronAPI?.getHistory) {
         window.electronAPI.getHistory().then((h) => {
           setRecentHistory((h || []).slice(0, 8));
         });
       }
     }
+    window.addEventListener(BOOKMARKS_UPDATED_EVENT, syncBm);
+    return () => window.removeEventListener(BOOKMARKS_UPDATED_EVENT, syncBm);
   }, [isToolsOpen]);
 
   const refreshToolbarExtensions = async () => {
@@ -1183,37 +1188,87 @@ export const TopBar: React.FC<TopBarProps> = ({
                       <ChevronRight className="h-3.5 w-3.5 text-stone-500" />
                     </button>
 
-                    {/* Pure Bookmarks Flyout (Just the bookmarks only) */}
+                    {/* Bookmarks Flyout with Bar Toggle, Manage, and Quick Remove */}
                     {activeSubmenu === 'bookmarks' && (
                       <div
                         ref={submenuRef}
                         className="absolute right-full top-0 pr-1.5 z-50 select-none"
                         onMouseEnter={() => setActiveSubmenu('bookmarks')}
                       >
-                        <div className="w-64 bg-[#1b1818] border border-white/[0.08] rounded-2xl p-2 shadow-2xl text-xs space-y-0.5 max-h-80 overflow-y-auto">
-                        {allBookmarks.length === 0 ? (
-                          <div className="text-stone-500 px-3 py-3 text-center text-xs">No bookmarks saved yet</div>
-                        ) : (
-                          allBookmarks.map((bm) => (
-                            <button
-                              key={bm.id}
-                              onClick={() => {
-                                onNavigate(bm.url);
-                                setIsToolsOpen(false);
-                                setActiveSubmenu('none');
-                              }}
-                              className="w-full flex items-center space-x-2 px-2 py-1.5 rounded-lg text-left hover:bg-white/[0.06] text-stone-300 hover:text-white transition-colors group"
-                              title={bm.title || bm.url}
-                            >
-                              {bm.favicon ? (
-                                <img src={bm.favicon} alt="" className="w-3.5 h-3.5 rounded shrink-0 object-contain" />
-                              ) : (
-                                <Bookmark className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                              )}
-                              <span className="truncate text-xs flex-1">{bm.title || bm.url}</span>
-                            </button>
-                          ))
-                        )}
+                        <div className="w-64 bg-[#1b1818] border border-white/[0.08] rounded-2xl p-2 shadow-2xl text-xs space-y-1 max-h-96 flex flex-col">
+                          {/* Controls */}
+                          <div className="space-y-0.5 pb-1.5 border-b border-white/[0.06] shrink-0">
+                            {onToggleBookmarksBar && (
+                              <button
+                                onClick={() => {
+                                  onToggleBookmarksBar();
+                                  setIsToolsOpen(false);
+                                  setActiveSubmenu('none');
+                                }}
+                                className="w-full flex items-center justify-between px-2 py-1.5 rounded-lg text-left hover:bg-white/[0.06] text-stone-200 hover:text-white transition-colors cursor-pointer"
+                              >
+                                <span className="text-xs">
+                                  {isBookmarksBarVisible ? 'Hide Bookmarks Bar' : 'Show Bookmarks Bar'}
+                                </span>
+                                <kbd className="text-[9.5px] text-stone-500 font-mono">Ctrl+Shift+B</kbd>
+                              </button>
+                            )}
+                            {onManageBookmarks && (
+                              <button
+                                onClick={() => {
+                                  onManageBookmarks();
+                                  setIsToolsOpen(false);
+                                  setActiveSubmenu('none');
+                                }}
+                                className="w-full flex items-center justify-between px-2 py-1.5 rounded-lg text-left hover:bg-white/[0.06] text-amber-300 hover:text-amber-200 transition-colors cursor-pointer"
+                              >
+                                <span className="text-xs font-medium">Manage Bookmarks...</span>
+                                <span className="text-[10px] text-stone-500">{allBookmarks.length}</span>
+                              </button>
+                            )}
+                          </div>
+
+                          {/* Bookmarks List */}
+                          <div className="overflow-y-auto space-y-0.5 max-h-60 custom-scrollbar">
+                            {allBookmarks.length === 0 ? (
+                              <div className="text-stone-500 px-3 py-3 text-center text-xs">No bookmarks saved yet</div>
+                            ) : (
+                              allBookmarks.map((bm) => (
+                                <div
+                                  key={bm.id}
+                                  className="w-full flex items-center space-x-1 px-1 py-0.5 rounded-lg hover:bg-white/[0.06] transition-colors group"
+                                >
+                                  <button
+                                    onClick={() => {
+                                      onNavigate(bm.url);
+                                      setIsToolsOpen(false);
+                                      setActiveSubmenu('none');
+                                    }}
+                                    className="flex-1 min-w-0 flex items-center space-x-2 px-1 py-1 text-left text-stone-300 hover:text-white cursor-pointer"
+                                    title={bm.title || bm.url}
+                                  >
+                                    {bm.favicon ? (
+                                      <img src={bm.favicon} alt="" className="w-3.5 h-3.5 rounded shrink-0 object-contain" />
+                                    ) : (
+                                      <Bookmark className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                                    )}
+                                    <span className="truncate text-xs flex-1">{bm.title || bm.url}</span>
+                                  </button>
+                                  <button
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      removeBookmark(bm.id);
+                                      setAllBookmarks(getBookmarks());
+                                    }}
+                                    className="opacity-0 group-hover:opacity-100 p-1 rounded text-stone-500 hover:text-rose-400 hover:bg-rose-500/10 transition-all cursor-pointer shrink-0"
+                                    title="Remove bookmark"
+                                  >
+                                    <X className="w-3 h-3" />
+                                  </button>
+                                </div>
+                              ))
+                            )}
+                          </div>
                         </div>
                       </div>
                     )}

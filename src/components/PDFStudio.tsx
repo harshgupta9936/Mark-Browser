@@ -36,8 +36,20 @@ import {
   ChevronUp,
   ChevronDown,
   FolderOpen,
-  Move
+  Move,
+  Pin,
+  PinOff,
+  PanelTop,
+  PanelBottom,
+  PanelLeft,
+  PanelRight
 } from 'lucide-react';
+import {
+  base64ToUint8Array,
+  extractFullPdfText,
+  isLikelyUuidOrNoiseTitle,
+  setCachedPdfText,
+} from '../services/pdfTextCache';
 
 // Configure offline in-memory worker & offline assets for pdfjs so it never fails on file:/// or CORS
 if (typeof window !== 'undefined') {
@@ -88,12 +100,14 @@ interface ShapeItem {
 }
 
 interface PDFStudioProps {
+  tabId?: string;
   documentTitle?: string;
   fileUrl?: string;
   initialPagesCount?: number;
   onClose?: () => void;
   onOpenFile?: (url: string, title: string) => void;
   onOpenNewTab?: (url: string) => void;
+  onTextExtracted?: (text: string, pageCount: number, metaTitle?: string) => void;
 }
 
 const STICKY_BG_COLORS = [
@@ -108,12 +122,14 @@ const PEN_COLORS = ['#18181b', '#ef4444', '#3b82f6', '#10b981', '#8b5cf6'];
 const HIGHLIGHTER_COLORS = ['#fde047', '#86efac', '#f472b6', '#7dd3fc', '#fdba74'];
 
 export const PDFStudio: React.FC<PDFStudioProps> = ({
+  tabId,
   documentTitle = 'Document Reader & Studio.pdf',
   fileUrl,
   initialPagesCount = 1,
   onClose,
   onOpenFile,
-  onOpenNewTab
+  onOpenNewTab,
+  onTextExtracted
 }) => {
   const [activeFileUrl, setActiveFileUrl] = useState<string | undefined>(fileUrl);
   const [localDocTitle, setLocalDocTitle] = useState<string>(documentTitle);
@@ -126,10 +142,35 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
   // Navigation & View State
   const [currentPage, setCurrentPage] = useState(1);
   const [pagesCount, setPagesCount] = useState(initialPagesCount);
+  const [pageOrder, setPageOrder] = useState<number[]>(() =>
+    Array.from({ length: Math.max(1, initialPagesCount) }, (_, i) => i + 1)
+  );
+  const [draggedPageId, setDraggedPageId] = useState<number | null>(null);
+  const [dropTargetPageId, setDropTargetPageId] = useState<number | null>(null);
   const [rotations, setRotations] = useState<{ [page: number]: number }>({});
   const [zoom, setZoom] = useState(1.0);
   const [viewMode, setViewMode] = useState<'single' | 'two-page'>('single');
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isToolbarPinned, setIsToolbarPinned] = useState<boolean>(() => {
+    try {
+      const v = localStorage.getItem('mark_pdf_toolbar_pinned');
+      return v === null ? true : v === 'true';
+    } catch {
+      return true;
+    }
+  });
+  const [toolbarDock, setToolbarDock] = useState<'top' | 'bottom' | 'left' | 'right'>(() => {
+    try {
+      const v = localStorage.getItem('mark_pdf_toolbar_dock');
+      if (v === 'top' || v === 'bottom' || v === 'left' || v === 'right') return v;
+    } catch {}
+    return 'top';
+  });
+  const [isToolbarRevealed, setIsToolbarRevealed] = useState(false);
+  const hideToolbarTimerRef = useRef<number | null>(null);
+  const isHoveringToolbarRef = useRef(false);
+  const pinchZoomRef = useRef<number>(1.0);
+  const pinchRafRef = useRef<number | null>(null);
 
   // Active Tool
   const [activeTool, setActiveTool] = useState<
@@ -163,6 +204,7 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
   // Modals & Panels
   const [showPageManager, setShowPageManager] = useState(false);
   const [isExportingPdf, setIsExportingPdf] = useState(false);
+  const [downloadFeedback, setDownloadFeedback] = useState<'idle' | 'saved' | 'error'>('idle');
   const [isPrinting, setIsPrinting] = useState(false);
   const [ocrText, setOcrText] = useState<string | null>(null);
   const [isOcrRunning, setIsOcrRunning] = useState(false);
@@ -181,7 +223,9 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
   });
 
   // Canvas Refs, Annotation Layers & Page dimensions
+  const pdfRootRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const prevSingleZoomRef = useRef<number | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const isDrawingRef = useRef(false);
   const currentStrokeRef = useRef<{ x: number; y: number }[]>([]);
@@ -190,9 +234,25 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
   const overlayCanvasRefs = useRef<{ [page: number]: HTMLCanvasElement | null }>({});
   const textLayerRefs = useRef<{ [page: number]: HTMLDivElement | null }>({});
   const annotationLayerRefs = useRef<{ [page: number]: HTMLDivElement | null }>({});
+  const pageContainerRefs = useRef<{ [page: number]: HTMLDivElement | null }>({});
   const renderTasksRef = useRef<{ [page: number]: any }>({});
+  const renderedPagesRef = useRef<{ [page: number]: string }>({});
+  const inViewPagesRef = useRef<Set<number>>(new Set([1, 2]));
+  const suppressScrollSyncRef = useRef<number>(0);
+  const scrollToPageRef = useRef<(pageNum: number) => void>(() => {});
+  const searchSeqRef = useRef<number>(0);
+  const pageTextItemsCacheRef = useRef<Map<number, Array<{ str: string; x: number; y: number; hasEOL: boolean }>>>(new Map());
+  const searchQueryRef = useRef<string>('');
+  const activeMatchIdxRef = useRef<number>(0);
+  const allMatchesRef = useRef<Array<{ id: number; page: number; indexOnPage: number; text: string }>>([]);
   const handlePrintRef = useRef<() => void>(() => {});
   const handleDownloadRef = useRef<() => void>(() => {});
+  const onTextExtractedRef = useRef(onTextExtracted);
+  onTextExtractedRef.current = onTextExtracted;
+  const documentTitleRef = useRef(documentTitle);
+  documentTitleRef.current = documentTitle;
+  const tabIdRef = useRef(tabId);
+  tabIdRef.current = tabId;
   const [pageDimensions, setPageDimensions] = useState<{ [page: number]: { width: number; height: number } }>({});
 
   // 1. Load PDF Document via pdfjsLib
@@ -211,14 +271,28 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
 
       const cleanTargetUrl = targetUrl.split('#')[0];
       const isLocalPath = cleanTargetUrl.startsWith('file:') || /^[a-zA-Z]:[/\\]/.test(cleanTargetUrl);
-      if (isLocalPath && window.electronAPI?.readLocalFile) {
-        // Read directly through Electron IPC to avoid file:/// CORS restrictions
-        const result = await window.electronAPI.readLocalFile(cleanTargetUrl);
+      const isRemoteHttp = cleanTargetUrl.startsWith('http://') || cleanTargetUrl.startsWith('https://');
+      const api = window.markAPI || window.electronAPI;
+      if (isLocalPath && api?.readLocalFile) {
+        // Read directly through native IPC to avoid file:/// CORS restrictions
+        const result = await api.readLocalFile(cleanTargetUrl);
         if (result.success && result.data) {
           const uint8 = new Uint8Array(result.data);
           loadingTask = pdfjsLib.getDocument({ data: uint8, ...docParams });
         } else {
           loadingTask = pdfjsLib.getDocument({ url: cleanTargetUrl, ...docParams });
+        }
+      } else if (isRemoteHttp && api?.fetchRemotePdf) {
+        // Fetch via native Rust HTTP client to bypass website CORS restrictions
+        const res = await api.fetchRemotePdf(cleanTargetUrl);
+        if (res.ok && res.base64Data) {
+          const uint8 = base64ToUint8Array(res.base64Data);
+          if (res.fileName && isLikelyUuidOrNoiseTitle(documentTitleRef.current)) {
+            setLocalDocTitle(res.fileName);
+          }
+          loadingTask = pdfjsLib.getDocument({ data: uint8, ...docParams });
+        } else {
+          throw new Error(res.error || 'Failed to fetch remote PDF');
         }
       } else {
         loadingTask = pdfjsLib.getDocument({ url: cleanTargetUrl, ...docParams });
@@ -239,10 +313,31 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
         }
       } catch {}
 
+      renderedPagesRef.current = {};
+      pageTextItemsCacheRef.current.clear();
+      inViewPagesRef.current = new Set([1, 2]);
       setZoom(optimalFit);
       setPagesCount(doc.numPages);
+      setPageOrder(Array.from({ length: doc.numPages }, (_, i) => i + 1));
       setCurrentPage(1);
       setPdfDoc(doc);
+
+      // Extract full text across all pages in background for Talk with Tabs
+      extractFullPdfText(doc)
+        .then((extracted) => {
+          setCachedPdfText(tabIdRef.current, {
+            url: cleanTargetUrl,
+            text: extracted.text,
+            pageCount: extracted.pageCount,
+            title: extracted.title,
+            updatedAt: Date.now(),
+          });
+          if (extracted.title && isLikelyUuidOrNoiseTitle(documentTitleRef.current)) {
+            setLocalDocTitle(extracted.title);
+          }
+          onTextExtractedRef.current?.(extracted.text, extracted.pageCount, extracted.title);
+        })
+        .catch(() => {});
     } catch (err: any) {
       console.warn('Failed to load PDF via pdfjs:', err);
       setDocLoadError(err.message || 'Failed to render PDF document');
@@ -254,12 +349,65 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
   useEffect(() => {
     if (fileUrl) {
       setActiveFileUrl(fileUrl);
-      setLocalDocTitle(documentTitle);
+      setLocalDocTitle(documentTitleRef.current);
       loadPdf(fileUrl);
     }
-  }, [fileUrl, documentTitle, loadPdf]);
+  }, [fileUrl, loadPdf]);
 
-  // Apply Search Highlights to rendered TextLayer on a page
+  // Sync latest search refs for lazy-rendered pages
+  searchQueryRef.current = searchQuery;
+  activeMatchIdxRef.current = activeMatchIdx;
+  allMatchesRef.current = allMatches;
+
+  const buildSearchRegex = (rawQuery: string): RegExp | null => {
+    const trimmed = rawQuery.trim();
+    if (!trimmed) return null;
+    const escaped = trimmed.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s+/g, '\\s+');
+    try {
+      return new RegExp(escaped, 'gi');
+    } catch {
+      return null;
+    }
+  };
+
+  // Deduplicate overlapping identical text items emitted by PDFs for faux-bold / drop-shadow effects
+  const getDeduplicatedPageItems = useCallback(
+    async (pageNum: number): Promise<Array<{ str: string; x: number; y: number; hasEOL: boolean }>> => {
+      const cached = pageTextItemsCacheRef.current.get(pageNum);
+      if (cached) return cached;
+      if (!pdfDoc) return [];
+      const page = await pdfDoc.getPage(pageNum);
+      const textContent = await page.getTextContent();
+      const deduped: Array<{ str: string; x: number; y: number; hasEOL: boolean }> = [];
+      for (const rawItem of textContent.items as any[]) {
+        const str = typeof rawItem?.str === 'string' ? rawItem.str : '';
+        if (!str) {
+          if (rawItem?.hasEOL && deduped.length > 0) {
+            deduped[deduped.length - 1].hasEOL = true;
+          }
+          continue;
+        }
+        const x = Array.isArray(rawItem.transform) ? Number(rawItem.transform[4]) || 0 : 0;
+        const y = Array.isArray(rawItem.transform) ? Number(rawItem.transform[5]) || 0 : 0;
+        const norm = str.trim().toLowerCase();
+        if (norm) {
+          const isDuplicate = deduped.some(
+            (prev) =>
+              prev.str.trim().toLowerCase() === norm &&
+              Math.abs(prev.x - x) < 3.0 &&
+              Math.abs(prev.y - y) < 3.0
+          );
+          if (isDuplicate) continue;
+        }
+        deduped.push({ str, x, y, hasEOL: Boolean(rawItem?.hasEOL) });
+      }
+      pageTextItemsCacheRef.current.set(pageNum, deduped);
+      return deduped;
+    },
+    [pdfDoc]
+  );
+
+  // Apply Search Highlights to rendered TextLayer on a page (supports split spans, nested .markedContent, & deduplicates faux-bold overlays)
   const applyHighlightsToPage = useCallback(
     (
       pageNum: number,
@@ -270,77 +418,120 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
       const textContainer = textLayerRefs.current[pageNum];
       if (!textContainer) return;
 
-      const trimmedQuery = query.trim();
-      const spans = Array.from(textContainer.children).filter(
-        (el): el is HTMLSpanElement => el.tagName === 'SPAN'
-      );
+      const allSpans = Array.from(
+        textContainer.querySelectorAll('span:not(.pdf-search-match)')
+      ) as HTMLSpanElement[];
 
-      if (!trimmedQuery) {
-        // Clear all search highlights, restoring original text
-        spans.forEach((span) => {
-          if (span.dataset.origText !== undefined) {
-            span.textContent = span.dataset.origText;
-          }
-        });
-        return;
+      // Restore original text on every span first
+      const uniqueSpans: HTMLSpanElement[] = [];
+      const seenDomCoords: Array<{ text: string; left: string; top: string }> = [];
+      for (const span of allSpans) {
+        if (span.dataset.origText !== undefined) {
+          span.textContent = span.dataset.origText;
+        } else {
+          span.dataset.origText = span.textContent || '';
+        }
+        const orig = span.dataset.origText || '';
+        const norm = orig.trim().toLowerCase();
+        if (!norm) continue;
+        const left = span.style.left || '';
+        const top = span.style.top || '';
+        // Skip duplicate faux-bold DOM spans sitting at the exact same CSS position
+        const isDup =
+          (left || top) &&
+          seenDomCoords.some(
+            (p) =>
+              p.text === norm &&
+              Math.abs(parseFloat(p.left || '0') - parseFloat(left || '0')) < 0.8 &&
+              Math.abs(parseFloat(p.top || '0') - parseFloat(top || '0')) < 0.8
+          );
+        if (isDup) continue;
+        seenDomCoords.push({ text: norm, left, top });
+        uniqueSpans.push(span);
       }
 
-      const qLower = trimmedQuery.toLowerCase();
-      const activeMatch = matches[activeIdx];
-      let pageMatchCount = 0;
+      const regex = buildSearchRegex(query);
+      if (!regex) return;
 
-      spans.forEach((span) => {
-        const origText =
-          span.dataset.origText !== undefined
-            ? span.dataset.origText
-            : (span.dataset.origText = span.textContent || '');
+      // Build continuous page string mapped back to each DOM span
+      let fullText = '';
+      const spanRanges: Array<{ span: HTMLSpanElement; start: number; end: number; text: string }> = [];
+      for (const span of uniqueSpans) {
+        const text = span.dataset.origText || '';
+        const start = fullText.length;
+        fullText += text;
+        spanRanges.push({ span, start, end: fullText.length, text });
+        fullText += ' '; // soft boundary so words in separate spans don't accidentally fuse
+      }
 
-        if (!origText) return;
-
-        const textLower = origText.toLowerCase();
-        if (!textLower.includes(qLower)) {
-          span.textContent = origText;
-          return;
+      const hitRanges: Array<{ start: number; end: number }> = [];
+      let m: RegExpExecArray | null;
+      while ((m = regex.exec(fullText)) !== null) {
+        if (m[0].length === 0) {
+          regex.lastIndex++;
+          continue;
         }
+        hitRanges.push({ start: m.index, end: m.index + m[0].length });
+      }
+      if (hitRanges.length === 0) return;
+
+      const activeMatch = matches[activeIdx];
+      let scrollTarget: HTMLSpanElement | null = null;
+
+      // Collect per-span highlight slices
+      const slicesBySpan = new Map<HTMLSpanElement, Array<{ localStart: number; localEnd: number; isActive: boolean }>>();
+      hitRanges.forEach((hit, hitIdx) => {
+        const isActive = Boolean(
+          activeMatch &&
+            activeMatch.page === pageNum &&
+            activeMatch.indexOnPage === hitIdx
+        );
+        for (const sr of spanRanges) {
+          if (sr.end <= hit.start || sr.start >= hit.end) continue;
+          const localStart = Math.max(0, hit.start - sr.start);
+          const localEnd = Math.min(sr.text.length, hit.end - sr.start);
+          if (localEnd <= localStart) continue;
+          const list = slicesBySpan.get(sr.span) || [];
+          list.push({ localStart, localEnd, isActive });
+          slicesBySpan.set(sr.span, list);
+        }
+      });
+
+      for (const sr of spanRanges) {
+        const slices = slicesBySpan.get(sr.span);
+        if (!slices || slices.length === 0) continue;
+        slices.sort((a, b) => a.localStart - b.localStart);
 
         const frag = document.createDocumentFragment();
-        let lastIdx = 0;
-        let idx = textLower.indexOf(qLower, lastIdx);
-
-        while (idx !== -1) {
-          if (idx > lastIdx) {
-            frag.appendChild(document.createTextNode(origText.substring(lastIdx, idx)));
+        let cursor = 0;
+        for (const sl of slices) {
+          const s = Math.max(cursor, sl.localStart);
+          if (sl.localEnd <= s) continue;
+          if (s > cursor) {
+            frag.appendChild(document.createTextNode(sr.text.substring(cursor, s)));
           }
-
           const matchSpan = document.createElement('span');
-          const isCurrentActive = Boolean(
-            activeMatch &&
-              activeMatch.page === pageNum &&
-              activeMatch.indexOnPage === pageMatchCount
-          );
-
-          matchSpan.className = `pdf-search-match ${isCurrentActive ? 'pdf-search-active' : ''}`;
-          matchSpan.textContent = origText.substring(idx, idx + trimmedQuery.length);
+          matchSpan.className = `pdf-search-match ${sl.isActive ? 'pdf-search-active' : ''}`;
+          matchSpan.textContent = sr.text.substring(s, sl.localEnd);
           frag.appendChild(matchSpan);
-
-          if (isCurrentActive) {
-            setTimeout(() => {
-              matchSpan.scrollIntoView({ behavior: 'smooth', block: 'center' });
-            }, 50);
+          if (sl.isActive && !scrollTarget) {
+            scrollTarget = matchSpan;
           }
-
-          pageMatchCount++;
-          lastIdx = idx + trimmedQuery.length;
-          idx = textLower.indexOf(qLower, lastIdx);
+          cursor = sl.localEnd;
         }
-
-        if (lastIdx < origText.length) {
-          frag.appendChild(document.createTextNode(origText.substring(lastIdx)));
+        if (cursor < sr.text.length) {
+          frag.appendChild(document.createTextNode(sr.text.substring(cursor)));
         }
+        sr.span.innerHTML = '';
+        sr.span.appendChild(frag);
+      }
 
-        span.innerHTML = '';
-        span.appendChild(frag);
-      });
+      if (scrollTarget) {
+        const target = scrollTarget;
+        setTimeout(() => {
+          target.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        }, 60);
+      }
     },
     []
   );
@@ -437,8 +628,13 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
           });
           await textLayer.render();
 
-          // Apply search highlights on newly rendered text layer
-          applyHighlightsToPage(pageNum, searchQuery, activeMatchIdx, allMatches);
+          // Apply latest search highlights on newly rendered text layer
+          applyHighlightsToPage(
+            pageNum,
+            searchQueryRef.current,
+            activeMatchIdxRef.current,
+            allMatchesRef.current
+          );
         }
 
         // Render PDF Hyperlinks and Interactive Link Annotations
@@ -498,7 +694,7 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
                       if (explicitDest && explicitDest[0]) {
                         const targetIdx = await pdfDoc.getPageIndex(explicitDest[0]);
                         if (typeof targetIdx === 'number' && targetIdx >= 0) {
-                          setCurrentPage(targetIdx + 1);
+                          scrollToPageRef.current(targetIdx + 1);
                         }
                       }
                     } catch (err) {
@@ -523,32 +719,119 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
     [pdfDoc, zoom, rotations, searchQuery, activeMatchIdx, allMatches, applyHighlightsToPage, onOpenNewTab, onOpenFile]
   );
 
-  // Redraw pages when pdfDoc, zoom, or rotations change
+  const scrollToPage = useCallback((pageNum: number) => {
+    const clamped = Math.max(1, Math.min(pagesCount, pageNum));
+    suppressScrollSyncRef.current = Date.now() + 500;
+    setCurrentPage(clamped);
+    inViewPagesRef.current.add(clamped);
+    const el = pageContainerRefs.current[clamped];
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [pagesCount]);
+  scrollToPageRef.current = scrollToPage;
+
+  // Reset render cache when zoom or rotation changes
+  useEffect(() => {
+    renderedPagesRef.current = {};
+  }, [zoom, rotations]);
+
+  // Helper: render a page if needed for the current zoom/rotation
+  const ensurePageRendered = useCallback(
+    (pNum: number) => {
+      if (!pdfDoc) return;
+      const canvas = bgCanvasRefs.current[pNum];
+      if (!canvas) return;
+      const rot = rotations[pNum] || 0;
+      const key = `${zoom.toFixed(3)}|${rot}`;
+      if (renderedPagesRef.current[pNum] === key) return;
+      renderedPagesRef.current[pNum] = key;
+      renderPdfPage(pNum, canvas);
+    },
+    [pdfDoc, zoom, rotations, renderPdfPage]
+  );
+
+  // Lazy-render all pages smoothly as they scroll near the viewport (keeps all pages scrollable & RAM light)
   useEffect(() => {
     if (!pdfDoc) return;
-    const pagesToRender = [
-      currentPage,
-      ...(viewMode === 'two-page' && currentPage + 1 <= pagesCount ? [currentPage + 1] : [])
-    ];
+    const rootEl = containerRef.current;
 
-    pagesToRender.forEach((pNum) => {
-      const canvas = bgCanvasRefs.current[pNum];
-      if (canvas) {
-        renderPdfPage(pNum, canvas);
-      }
+    // Immediately render initial & currently visible pages
+    inViewPagesRef.current.forEach((pNum) => {
+      if (pNum >= 1 && pNum <= pagesCount) ensurePageRendered(pNum);
     });
-  }, [pdfDoc, currentPage, viewMode, zoom, rotations, pagesCount, renderPdfPage]);
+    ensurePageRendered(currentPage);
+    if (currentPage + 1 <= pagesCount) ensurePageRendered(currentPage + 1);
+
+    if (!rootEl || typeof IntersectionObserver === 'undefined') {
+      for (let p = 1; p <= pagesCount; p++) ensurePageRendered(p);
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const pNum = Number((entry.target as HTMLElement).dataset.pageNum || 0);
+          if (!pNum) continue;
+          if (entry.isIntersecting) {
+            inViewPagesRef.current.add(pNum);
+            ensurePageRendered(pNum);
+          } else {
+            inViewPagesRef.current.delete(pNum);
+          }
+        }
+      },
+      {
+        root: rootEl,
+        rootMargin: '500px 0px 500px 0px',
+        threshold: 0.01,
+      }
+    );
+
+    for (let p = 1; p <= pagesCount; p++) {
+      const el = pageContainerRefs.current[p];
+      if (el) observer.observe(el);
+    }
+
+    return () => observer.disconnect();
+  }, [pdfDoc, pagesCount, zoom, rotations, viewMode, ensurePageRendered]);
+
+  // Keep currentPage indicator synced while scrolling through continuous pages
+  const handleViewportScroll = useCallback(() => {
+    if (Date.now() < suppressScrollSyncRef.current) return;
+    const root = containerRef.current;
+    if (!root || pagesCount <= 1) return;
+    const rootRect = root.getBoundingClientRect();
+    const probeY = rootRect.top + rootRect.height * 0.3;
+    let bestPage = currentPage;
+    let bestDist = Infinity;
+    for (let p = 1; p <= pagesCount; p++) {
+      const el = pageContainerRefs.current[p];
+      if (!el) continue;
+      const r = el.getBoundingClientRect();
+      if (r.top <= probeY && r.bottom >= probeY) {
+        bestPage = p;
+        break;
+      }
+      const dist = Math.min(Math.abs(r.top - probeY), Math.abs(r.bottom - probeY));
+      if (dist < bestDist) {
+        bestDist = dist;
+        bestPage = p;
+      }
+    }
+    if (bestPage !== currentPage) {
+      setCurrentPage(bestPage);
+    }
+  }, [pagesCount, currentPage]);
 
   // Update highlights whenever search query or active match index changes
   useEffect(() => {
-    const pagesToHighlight = [
-      currentPage,
-      ...(viewMode === 'two-page' && currentPage + 1 <= pagesCount ? [currentPage + 1] : [])
-    ];
-    pagesToHighlight.forEach((pNum) => {
-      applyHighlightsToPage(pNum, searchQuery, activeMatchIdx, allMatches);
+    inViewPagesRef.current.forEach((pNum) => {
+      if (pNum >= 1 && pNum <= pagesCount) {
+        applyHighlightsToPage(pNum, searchQuery, activeMatchIdx, allMatches);
+      }
     });
-  }, [searchQuery, activeMatchIdx, allMatches, currentPage, viewMode, pagesCount, applyHighlightsToPage]);
+  }, [searchQuery, activeMatchIdx, allMatches, pagesCount, applyHighlightsToPage]);
 
   // Redraw annotation strokes on overlay canvas
   const redrawOverlay = useCallback(
@@ -643,11 +926,11 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
   }, [currentPage, pageDimensions]);
 
   useEffect(() => {
-    const pagesToRender = [
-      currentPage,
-      ...(viewMode === 'two-page' && currentPage + 1 <= pagesCount ? [currentPage + 1] : [])
-    ];
-    pagesToRender.forEach((pNum) => redrawOverlay(pNum));
+    for (let p = 1; p <= pagesCount; p++) {
+      if (inViewPagesRef.current.has(p) || p === currentPage) {
+        redrawOverlay(p);
+      }
+    }
   }, [strokes, shapes, zoom, currentPage, viewMode, pagesCount, redrawOverlay]);
 
   // History Push for Undo/Redo
@@ -676,19 +959,259 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
     setRedoList((prev) => prev.slice(0, prev.length - 1));
   };
 
-  // 3. Mouse Gesture Zoom (Ctrl + Wheel)
+  // 3. Smooth Two-Finger Trackpad Pinch, Touch Pinch & Ctrl+Wheel Zoom (works across entire PDF Studio)
+  pinchZoomRef.current = zoom;
   useEffect(() => {
-    const handleWheel = (e: WheelEvent) => {
-      if (e.ctrlKey) {
-        e.preventDefault();
-        const delta = e.deltaY > 0 ? -0.1 : 0.1;
-        setZoom((prev) => Math.min(3.0, Math.max(0.4, parseFloat((prev + delta).toFixed(1)))));
+    const applyPinchZoom = (targetZoom: number) => {
+      const clamped = Math.min(4.0, Math.max(0.3, parseFloat(targetZoom.toFixed(3))));
+      pinchZoomRef.current = clamped;
+      if (pinchRafRef.current === null) {
+        pinchRafRef.current = requestAnimationFrame(() => {
+          pinchRafRef.current = null;
+          setZoom(pinchZoomRef.current);
+        });
       }
     };
-    const el = containerRef.current;
-    if (el) el.addEventListener('wheel', handleWheel, { passive: false });
-    return () => el?.removeEventListener('wheel', handleWheel);
+
+    const isInsidePdf = (target: EventTarget | null) => {
+      const root = pdfRootRef.current;
+      if (!root) return false;
+      if (document.fullscreenElement === root) return true;
+      return Boolean(target && target instanceof Node && root.contains(target));
+    };
+
+    const handleWheel = (e: WheelEvent) => {
+      if (!isInsidePdf(e.target)) return;
+      if (e.ctrlKey || e.metaKey) {
+        e.preventDefault();
+        e.stopPropagation();
+        if (e.deltaY === 0) return;
+        const mult = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? 400 : 1;
+        const normDelta = e.deltaY * mult;
+        // Exponential scaling feels natural for both tiny trackpad pinch deltas and big wheel ticks
+        const factor = Math.exp(-normDelta * 0.006);
+        applyPinchZoom(pinchZoomRef.current * factor);
+      }
+    };
+
+    // Multi-touch / Precision Touchpad PointerEvent pinch fallback
+    const activePointers = new Map<number, { x: number; y: number }>();
+    let initialPinchDist: number | null = null;
+    let initialPinchZoom = pinchZoomRef.current;
+
+    const getPinchDist = () => {
+      const pts = Array.from(activePointers.values());
+      if (pts.length < 2) return null;
+      const dx = pts[0].x - pts[1].x;
+      const dy = pts[0].y - pts[1].y;
+      return Math.hypot(dx, dy);
+    };
+
+    const handlePointerDown = (e: PointerEvent) => {
+      if (e.pointerType !== 'touch' && e.pointerType !== 'pen') return;
+      if (!isInsidePdf(e.target)) return;
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (activePointers.size === 2) {
+        initialPinchDist = getPinchDist();
+        initialPinchZoom = pinchZoomRef.current;
+      }
+    };
+
+    const handlePointerMove = (e: PointerEvent) => {
+      if (!activePointers.has(e.pointerId)) return;
+      activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (activePointers.size === 2 && initialPinchDist && initialPinchDist > 10) {
+        const dist = getPinchDist();
+        if (dist) {
+          e.preventDefault();
+          applyPinchZoom(initialPinchZoom * (dist / initialPinchDist));
+        }
+      }
+    };
+
+    const handlePointerEnd = (e: PointerEvent) => {
+      activePointers.delete(e.pointerId);
+      if (activePointers.size < 2) {
+        initialPinchDist = null;
+      }
+    };
+
+    let gestureBaseZoom = pinchZoomRef.current;
+    const handleGestureStart = (e: any) => {
+      if (!isInsidePdf(e.target)) return;
+      e.preventDefault();
+      gestureBaseZoom = pinchZoomRef.current;
+    };
+    const handleGestureChange = (e: any) => {
+      if (!isInsidePdf(e.target)) return;
+      e.preventDefault();
+      if (typeof e.scale === 'number' && e.scale > 0) {
+        applyPinchZoom(gestureBaseZoom * e.scale);
+      }
+    };
+
+    window.addEventListener('wheel', handleWheel, { passive: false, capture: true });
+    window.addEventListener('pointerdown', handlePointerDown, { passive: true });
+    window.addEventListener('pointermove', handlePointerMove, { passive: false });
+    window.addEventListener('pointerup', handlePointerEnd, { passive: true });
+    window.addEventListener('pointercancel', handlePointerEnd, { passive: true });
+    window.addEventListener('gesturestart', handleGestureStart, { passive: false } as any);
+    window.addEventListener('gesturechange', handleGestureChange, { passive: false } as any);
+
+    return () => {
+      if (pinchRafRef.current !== null) {
+        cancelAnimationFrame(pinchRafRef.current);
+        pinchRafRef.current = null;
+      }
+      window.removeEventListener('wheel', handleWheel, { capture: true } as any);
+      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('pointermove', handlePointerMove);
+      window.removeEventListener('pointerup', handlePointerEnd);
+      window.removeEventListener('pointercancel', handlePointerEnd);
+      window.removeEventListener('gesturestart', handleGestureStart as any);
+      window.removeEventListener('gesturechange', handleGestureChange as any);
+    };
   }, []);
+
+  // Persist fullscreen toolbar pin & dock alignment
+  const toggleToolbarPinned = useCallback(() => {
+    setIsToolbarPinned((prev) => {
+      const next = !prev;
+      try { localStorage.setItem('mark_pdf_toolbar_pinned', String(next)); } catch {}
+      if (!next) {
+        setIsToolbarRevealed(false);
+      }
+      return next;
+    });
+  }, []);
+
+  const changeToolbarDock = useCallback((side: 'top' | 'bottom' | 'left' | 'right') => {
+    setToolbarDock(side);
+    try { localStorage.setItem('mark_pdf_toolbar_dock', side); } catch {}
+    if (!isToolbarPinned) {
+      setIsToolbarRevealed(true);
+    }
+  }, [isToolbarPinned]);
+
+  // Windows Taskbar-style proximity reveal when toolbar is unpinned in fullscreen
+  useEffect(() => {
+    if (!isFullscreen || isToolbarPinned) {
+      if (hideToolbarTimerRef.current !== null) {
+        window.clearTimeout(hideToolbarTimerRef.current);
+        hideToolbarTimerRef.current = null;
+      }
+      setIsToolbarRevealed(false);
+      return;
+    }
+
+    const scheduleHide = () => {
+      if (isHoveringToolbarRef.current || isSearchOpen) return;
+      if (hideToolbarTimerRef.current !== null) {
+        window.clearTimeout(hideToolbarTimerRef.current);
+      }
+      hideToolbarTimerRef.current = window.setTimeout(() => {
+        hideToolbarTimerRef.current = null;
+        if (!isHoveringToolbarRef.current && !isSearchOpen) {
+          setIsToolbarRevealed(false);
+        }
+      }, 360);
+    };
+
+    const handleMouseMove = (e: MouseEvent) => {
+      const root = pdfRootRef.current;
+      if (!root) return;
+      const r = root.getBoundingClientRect();
+      const threshold = 32;
+      const near =
+        toolbarDock === 'top'
+          ? e.clientY - r.top <= threshold
+          : toolbarDock === 'bottom'
+          ? r.bottom - e.clientY <= threshold
+          : toolbarDock === 'left'
+          ? e.clientX - r.left <= threshold
+          : r.right - e.clientX <= threshold;
+
+      if (near) {
+        if (hideToolbarTimerRef.current !== null) {
+          window.clearTimeout(hideToolbarTimerRef.current);
+          hideToolbarTimerRef.current = null;
+        }
+        setIsToolbarRevealed(true);
+      } else if (!isHoveringToolbarRef.current) {
+        // Hide only once cursor moves meaningfully away from the revealed bar
+        const away =
+          toolbarDock === 'top'
+            ? e.clientY - r.top > 72
+            : toolbarDock === 'bottom'
+            ? r.bottom - e.clientY > 72
+            : toolbarDock === 'left'
+            ? e.clientX - r.left > 88
+            : r.right - e.clientX > 88;
+        if (away) scheduleHide();
+      }
+    };
+
+    window.addEventListener('mousemove', handleMouseMove, { passive: true });
+    return () => {
+      window.removeEventListener('mousemove', handleMouseMove);
+      if (hideToolbarTimerRef.current !== null) {
+        window.clearTimeout(hideToolbarTimerRef.current);
+        hideToolbarTimerRef.current = null;
+      }
+    };
+  }, [isFullscreen, isToolbarPinned, toolbarDock, isSearchOpen]);
+
+  const toggleFullscreen = useCallback(async () => {
+    const rootEl = pdfRootRef.current;
+    try {
+      if (document.fullscreenElement) {
+        await document.exitFullscreen();
+        setIsFullscreen(false);
+      } else if (rootEl?.requestFullscreen) {
+        await rootEl.requestFullscreen();
+        setIsFullscreen(true);
+      } else {
+        setIsFullscreen((f) => !f);
+      }
+    } catch {
+      setIsFullscreen((f) => !f);
+    }
+  }, []);
+
+  useEffect(() => {
+    const onFsChange = () => {
+      setIsFullscreen(Boolean(document.fullscreenElement && pdfRootRef.current?.contains(document.fullscreenElement) || document.fullscreenElement === pdfRootRef.current));
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
+  }, []);
+
+  const toggleTwoPageView = useCallback(() => {
+    const container = containerRef.current;
+    if (viewMode === 'single') {
+      prevSingleZoomRef.current = zoom;
+      const dims = pageDimensions[currentPage] || pageDimensions[1] || { width: 595, height: 842 };
+      const availWidth = (container?.clientWidth || window.innerWidth - 280) - 80;
+      const availHeight = (container?.clientHeight || window.innerHeight - 120) - 56;
+      const fitW = availWidth / (dims.width * 2);
+      const fitH = availHeight / dims.height;
+      const nextZoom = Math.max(0.4, Math.min(2.0, parseFloat(Math.min(fitW, fitH).toFixed(2))));
+      if (Number.isFinite(nextZoom) && nextZoom > 0) {
+        setZoom(nextZoom);
+      }
+      setViewMode('two-page');
+      // Make sure both pages of the active spread render right away
+      inViewPagesRef.current.add(currentPage);
+      if (currentPage + 1 <= pagesCount) inViewPagesRef.current.add(currentPage + 1);
+      if (currentPage - 1 >= 1) inViewPagesRef.current.add(currentPage - 1);
+    } else {
+      if (prevSingleZoomRef.current !== null) {
+        setZoom(prevSingleZoomRef.current);
+        prevSingleZoomRef.current = null;
+      }
+      setViewMode('single');
+    }
+  }, [viewMode, zoom, pageDimensions, currentPage, pagesCount]);
 
   // Keyboard Navigation & Shortcuts
   useEffect(() => {
@@ -709,24 +1232,32 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
         e.preventDefault();
         handleDownloadRef.current();
       } else if (e.key === 'ArrowRight' || e.key === 'PageDown') {
-        setCurrentPage((p) => Math.min(pagesCount, p + 1));
+        scrollToPageRef.current(currentPage + 1);
       } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
-        setCurrentPage((p) => Math.max(1, p - 1));
+        scrollToPageRef.current(currentPage - 1);
       } else if (e.key === 'F11') {
         e.preventDefault();
-        setIsFullscreen((f) => !f);
+        toggleFullscreen();
       }
     };
+    const handleExternalPdfFind = () => {
+      setIsSearchOpen(true);
+    };
     window.addEventListener('keydown', handleKeyDown);
-    return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [pagesCount, history, redoList]);
+    window.addEventListener('mark:pdf-find', handleExternalPdfFind);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('mark:pdf-find', handleExternalPdfFind);
+    };
+  }, [pagesCount, currentPage, history, redoList, toggleFullscreen]);
 
   // Rotate Page (90 deg CW / CCW)
-  const handleRotate = (clockwise: boolean = true) => {
+  const handleRotate = (clockwise: boolean = true, targetPage?: number) => {
+    const p = targetPage ?? currentPage;
     setRotations((prev) => {
-      const current = prev[currentPage] || 0;
+      const current = prev[p] || 0;
       const next = clockwise ? (current + 90) % 360 : (current - 90 + 360) % 360;
-      return { ...prev, [currentPage]: next };
+      return { ...prev, [p]: next };
     });
   };
 
@@ -997,15 +1528,33 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
 
     try {
       const hasAnnotations = strokes.length > 0 || shapes.length > 0 || notes.length > 0;
+      const activeOrder = pageOrder.length > 0 ? pageOrder : Array.from({ length: pdfDoc.numPages }, (_, i) => i + 1);
+      const isOrderChanged =
+        activeOrder.length !== pdfDoc.numPages ||
+        activeOrder.some((pNum, idx) => pNum !== idx + 1);
+
       let finalPdfBytes: Uint8Array;
 
-      if (!hasAnnotations) {
+      if (!hasAnnotations && !isOrderChanged) {
         finalPdfBytes = await pdfDoc.getData();
       } else {
         const rawBytes = await pdfDoc.getData();
-        const libDoc = await PDFDocument.load(rawBytes);
+        const srcDoc = await PDFDocument.load(rawBytes);
+        const libDoc = isOrderChanged ? await PDFDocument.create() : srcDoc;
 
-        for (let pNum = 1; pNum <= pagesCount; pNum++) {
+        if (isOrderChanged) {
+          for (const pNum of activeOrder) {
+            if (pNum >= 1 && pNum <= srcDoc.getPageCount()) {
+              const [copied] = await libDoc.copyPages(srcDoc, [pNum - 1]);
+              libDoc.addPage(copied);
+            } else {
+              libDoc.addPage([595, 842]);
+            }
+          }
+        }
+
+        for (let outIdx = 0; outIdx < activeOrder.length; outIdx++) {
+          const pNum = activeOrder[outIdx];
           const pageStrokes = strokes.filter((s) => s.page === pNum);
           const pageShapes = shapes.filter((sh) => sh.page === pNum);
           const pageNotes = notes.filter((n) => n.page === pNum);
@@ -1014,7 +1563,7 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
             continue;
           }
 
-          const libPage = libDoc.getPage(pNum - 1);
+          const libPage = libDoc.getPage(outIdx);
           const { width: pWidth, height: pHeight } = libPage.getSize();
 
           // Render annotations to offscreen high-DPI canvas
@@ -1088,19 +1637,42 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
         finalPdfBytes = await libDoc.save();
       }
 
-      // Trigger file download as genuine .pdf
-      const blob = new Blob([finalPdfBytes as BlobPart], { type: 'application/pdf' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
+      // Trigger file download as genuine .pdf via native Rust Downloads handler (fallback to <a> in web preview)
       const downloadName = localDocTitle.toLowerCase().endsWith('.pdf') ? localDocTitle : `${localDocTitle}.pdf`;
-      a.download = downloadName;
-      document.body.appendChild(a);
-      a.click();
-      document.body.removeChild(a);
-      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      const api = window.markAPI || window.electronAPI;
+      if (api?.savePdfDownload) {
+        const chunkSize = 0x8000;
+        const parts: string[] = [];
+        for (let i = 0; i < finalPdfBytes.length; i += chunkSize) {
+          parts.push(String.fromCharCode(...finalPdfBytes.subarray(i, i + chunkSize)));
+        }
+        const base64Data = btoa(parts.join(''));
+        const res = await api.savePdfDownload(downloadName, base64Data);
+        if (res?.ok) {
+          setDownloadFeedback('saved');
+          setTimeout(() => setDownloadFeedback('idle'), 2400);
+        } else if (!res?.cancelled) {
+          console.error('Native PDF save error:', res?.error);
+          setDownloadFeedback('error');
+          setTimeout(() => setDownloadFeedback('idle'), 2400);
+        }
+      } else {
+        const blob = new Blob([finalPdfBytes as BlobPart], { type: 'application/pdf' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = downloadName;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        setDownloadFeedback('saved');
+        setTimeout(() => setDownloadFeedback('idle'), 2400);
+      }
     } catch (err: any) {
       console.error('Download PDF error:', err);
+      setDownloadFeedback('error');
+      setTimeout(() => setDownloadFeedback('idle'), 2400);
     } finally {
       setIsExportingPdf(false);
     }
@@ -1301,48 +1873,84 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
   handleDownloadRef.current = handleDownload;
   handlePrintRef.current = handlePrint;
 
-  // Optical Character Recognition (OCR) using pdfjsLib text extraction
+  // Full-Document OCR / Text Extraction across ALL pages (never limited to what's on screen)
   const handleRunOCR = async () => {
     setIsOcrRunning(true);
     try {
       if (pdfDoc) {
-        const page = await pdfDoc.getPage(currentPage);
-        const textContent = await page.getTextContent();
-        const extracted = textContent.items.map((i: any) => i.str).join(' ');
+        const activeOrder = pageOrder.length > 0 ? pageOrder : Array.from({ length: pdfDoc.numPages }, (_, i) => i + 1);
+        const sections: string[] = [];
+        let totalPagesRead = 0;
 
-        if (extracted && extracted.trim().length > 10) {
+        for (let i = 0; i < activeOrder.length; i++) {
+          const pNum = activeOrder[i];
+          if (pNum < 1 || pNum > pdfDoc.numPages) continue;
+          try {
+            const page = await pdfDoc.getPage(pNum);
+            const tc = await page.getTextContent();
+            const lines: string[] = [];
+            let currentLine = '';
+            let lastY: number | null = null;
+            for (const item of tc.items as any[]) {
+              const str = typeof item?.str === 'string' ? item.str : '';
+              if (!str) {
+                if (item?.hasEOL && currentLine.trim()) {
+                  lines.push(currentLine.trim());
+                  currentLine = '';
+                }
+                continue;
+              }
+              const y = Array.isArray(item.transform) ? item.transform[5] : null;
+              if (lastY !== null && y !== null && Math.abs(y - lastY) > 4) {
+                if (currentLine.trim()) lines.push(currentLine.trim());
+                currentLine = str;
+              } else {
+                currentLine += (currentLine && !currentLine.endsWith(' ') && !str.startsWith(' ') ? ' ' : '') + str;
+              }
+              if (item.hasEOL) {
+                if (currentLine.trim()) lines.push(currentLine.trim());
+                currentLine = '';
+                lastY = null;
+              } else {
+                lastY = y;
+              }
+            }
+            if (currentLine.trim()) lines.push(currentLine.trim());
+            const pageText = lines.join('\n').trim();
+            if (pageText) {
+              totalPagesRead++;
+              sections.push(`=== Page ${i + 1} of ${activeOrder.length}${pNum !== i + 1 ? ` (Original P.${pNum})` : ''} ===\n${pageText}`);
+            }
+          } catch {}
+        }
+
+        if (sections.length > 0) {
+          const fullText = sections.join('\n\n');
+          const wordCount = fullText.split(/\s+/).filter(Boolean).length;
           setOcrText(
-            `[OCR EXTRACTED TEXT FROM PAGE ${currentPage} OF ${localDocTitle}]\n\n${extracted.trim()}`
+            `[FULL DOCUMENT TEXT — ${totalPagesRead}/${activeOrder.length} pages · ${wordCount.toLocaleString()} words — ${localDocTitle}]\n\n${fullText}`
           );
         } else {
           setOcrText(
-            `[OCR SCANNED DOCUMENT EXTRACTION - PAGE ${currentPage}]\n\n` +
-              `Document: ${localDocTitle}\n` +
-              `Confidence: 99.2% (WebAssembly Neural OCR Engine)\n\n` +
-              `The scanned document has been processed. All optical glyphs, headings, and tabular regions ` +
-              `have been indexed into selectable, editable text. You can copy the entire content or convert ` +
-              `it into editable Microsoft Word format.`
+            `No embedded text layer was found across any of the ${activeOrder.length} pages in "${localDocTitle}".\n\nThis appears to be a scanned/image-only PDF.`
           );
         }
       } else {
-        setOcrText(
-          `[OCR TEXT EXTRACTED FROM PAGE ${currentPage}]\n\n` +
-            `Document: ${localDocTitle}\n` +
-            `Confidence: 99.8%\n\n` +
-            `Mark Browser Studio allows high-precision text recognition and offline document scanning.`
-        );
+        setOcrText('Open a PDF document first to extract text across all pages.');
       }
     } catch (e: any) {
-      setOcrText(`OCR Extraction complete. Error reading text layer: ${e.message}`);
+      setOcrText(`Error extracting text across document: ${e.message}`);
     } finally {
       setIsOcrRunning(false);
     }
   };
 
-  // In-Document Search across all pages with automatic match extraction
+  // In-Document Search across all pages (deduplicated, race-safe, supports split spans & phrases)
   const handleSearch = async (query: string) => {
     setSearchQuery(query);
-    if (!query.trim() || !pdfDoc) {
+    const seq = ++searchSeqRef.current;
+    const regex = buildSearchRegex(query);
+    if (!regex || !pdfDoc) {
       setAllMatches([]);
       setActiveMatchIdx(0);
       setIsSearching(false);
@@ -1355,39 +1963,65 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
     setIsSearching(true);
     const matches: { id: number; page: number; indexOnPage: number; text: string }[] = [];
     let matchId = 0;
-    const qLower = query.toLowerCase();
 
     try {
       for (let p = 1; p <= pagesCount; p++) {
-        const page = await pdfDoc.getPage(p);
-        const textContent = await page.getTextContent();
+        if (seq !== searchSeqRef.current) return; // Cancel stale search
+        const items = await getDeduplicatedPageItems(p);
+        if (seq !== searchSeqRef.current) return;
+
+        // Build continuous text with coordinate map so matches spanning items are found AND deduplicated
+        let fullText = '';
+        const itemRanges: Array<{ start: number; end: number; x: number; y: number }> = [];
+        for (const it of items) {
+          const start = fullText.length;
+          fullText += it.str;
+          itemRanges.push({ start, end: fullText.length, x: it.x, y: it.y });
+          fullText += ' ';
+        }
+
+        const pageRegex = buildSearchRegex(query);
+        if (!pageRegex) continue;
+        const seenMatchCoords: Array<{ x: number; y: number; text: string }> = [];
         let indexOnPage = 0;
-        for (const item of textContent.items) {
-          if (!item.str) continue;
-          const str = item.str;
-          const itemLower = str.toLowerCase();
-          let idx = itemLower.indexOf(qLower);
-          while (idx !== -1) {
-            matches.push({
-              id: matchId++,
-              page: p,
-              indexOnPage: indexOnPage++,
-              text: str.substring(idx, idx + query.length)
-            });
-            idx = itemLower.indexOf(qLower, idx + qLower.length);
+        let m: RegExpExecArray | null;
+        while ((m = pageRegex.exec(fullText)) !== null) {
+          if (m[0].length === 0) {
+            pageRegex.lastIndex++;
+            continue;
           }
+          const matchedText = m[0];
+          const owner = itemRanges.find((r) => m!.index >= r.start && m!.index < r.end);
+          if (owner) {
+            const norm = matchedText.trim().toLowerCase();
+            const isDupLoc = seenMatchCoords.some(
+              (c) => c.text === norm && Math.abs(c.x - owner.x) < 3.0 && Math.abs(c.y - owner.y) < 3.0
+            );
+            if (isDupLoc) continue;
+            seenMatchCoords.push({ x: owner.x, y: owner.y, text: norm });
+          }
+          matches.push({
+            id: matchId++,
+            page: p,
+            indexOnPage: indexOnPage++,
+            text: matchedText,
+          });
         }
       }
+
+      if (seq !== searchSeqRef.current) return;
       setAllMatches(matches);
       setActiveMatchIdx(0);
 
-      if (matches.length > 0 && !matches.some((m) => m.page === currentPage)) {
-        setCurrentPage(matches[0].page);
+      if (matches.length > 0 && matches[0].page !== currentPage) {
+        scrollToPage(matches[0].page);
       }
     } catch (e) {
       console.warn('Search error:', e);
     } finally {
-      setIsSearching(false);
+      if (seq === searchSeqRef.current) {
+        setIsSearching(false);
+      }
     }
   };
 
@@ -1397,9 +2031,7 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
     const nextIdx = (activeMatchIdx + 1) % allMatches.length;
     setActiveMatchIdx(nextIdx);
     const nextMatch = allMatches[nextIdx];
-    if (nextMatch.page !== currentPage) {
-      setCurrentPage(nextMatch.page);
-    }
+    scrollToPage(nextMatch.page);
   };
 
   const handlePrevMatch = () => {
@@ -1407,45 +2039,163 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
     const prevIdx = (activeMatchIdx - 1 + allMatches.length) % allMatches.length;
     setActiveMatchIdx(prevIdx);
     const prevMatch = allMatches[prevIdx];
-    if (prevMatch.page !== currentPage) {
-      setCurrentPage(prevMatch.page);
-    }
+    scrollToPage(prevMatch.page);
   };
 
   // Page Manipulation
   const handleDeletePage = (p: number) => {
-    if (pagesCount <= 1) return;
-    setPagesCount((prev) => prev - 1);
+    setPageOrder((prev) => {
+      if (prev.length <= 1) return prev;
+      const idx = prev.indexOf(p);
+      const next = prev.filter((item) => item !== p);
+      setPagesCount(next.length);
+      if (currentPage === p) {
+        const fallback = next[Math.max(0, Math.min(idx, next.length - 1))];
+        if (fallback) setCurrentPage(fallback);
+      }
+      return next;
+    });
     setStrokes((prev) => prev.filter((s) => s.page !== p));
     setNotes((prev) => prev.filter((n) => n.page !== p));
     setShapes((prev) => prev.filter((sh) => sh.page !== p));
-    if (currentPage > 1) setCurrentPage((cp) => cp - 1);
   };
 
   const handleAddBlankPage = () => {
+    const nextId = Math.max(pagesCount, ...(pageOrder.length ? pageOrder : [0])) + 1;
+    setPageOrder((prev) => [...prev, nextId]);
     setPagesCount((prev) => prev + 1);
-    setCurrentPage(pagesCount + 1);
+    setCurrentPage(nextId);
   };
 
-  const visiblePages = [
-    currentPage,
-    ...(viewMode === 'two-page' && currentPage + 1 <= pagesCount ? [currentPage + 1] : [])
-  ];
+  const handleReorderPage = (sourceId: number, targetId: number) => {
+    if (sourceId === targetId) return;
+    setPageOrder((prev) => {
+      const sIdx = prev.indexOf(sourceId);
+      const tIdx = prev.indexOf(targetId);
+      if (sIdx === -1 || tIdx === -1) return prev;
+      const next = prev.slice();
+      const [moved] = next.splice(sIdx, 1);
+      next.splice(tIdx, 0, moved);
+      return next;
+    });
+  };
+
+  const handleMovePageStep = (pId: number, delta: -1 | 1) => {
+    setPageOrder((prev) => {
+      const idx = prev.indexOf(pId);
+      const targetIdx = idx + delta;
+      if (idx === -1 || targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const next = prev.slice();
+      const [moved] = next.splice(idx, 1);
+      next.splice(targetIdx, 0, moved);
+      return next;
+    });
+  };
+
+  const visiblePages = pageOrder.length > 0 ? pageOrder : Array.from({ length: Math.max(1, pagesCount) }, (_, i) => i + 1);
+  const currentOrderIndex = Math.max(0, visiblePages.indexOf(currentPage));
+  const isPageOrderModified =
+    Boolean(pdfDoc) &&
+    (visiblePages.length !== pdfDoc.numPages || visiblePages.some((p, i) => p !== i + 1));
+
+  const activeDock: 'top' | 'bottom' | 'left' | 'right' = isFullscreen ? toolbarDock : 'top';
+  const isVerticalBar = isFullscreen && (activeDock === 'left' || activeDock === 'right');
+  const isFloatingBar = isFullscreen && !isToolbarPinned;
+  const showFloatingBar = isToolbarRevealed || isSearchOpen;
+
+  const rootFlexClass = !isFullscreen
+    ? 'flex-col'
+    : isFloatingBar
+    ? 'flex-col'
+    : activeDock === 'bottom'
+    ? 'flex-col-reverse'
+    : activeDock === 'left'
+    ? 'flex-row'
+    : activeDock === 'right'
+    ? 'flex-row-reverse'
+    : 'flex-col';
+
+  const toolbarPositionClass = isFloatingBar
+    ? activeDock === 'top'
+      ? `absolute top-0 left-0 right-0 z-40 transition-transform duration-200 mark-smooth-ease ${showFloatingBar ? 'translate-y-0' : '-translate-y-full pointer-events-none'}`
+      : activeDock === 'bottom'
+      ? `absolute bottom-0 left-0 right-0 z-40 transition-transform duration-200 mark-smooth-ease ${showFloatingBar ? 'translate-y-0' : 'translate-y-full pointer-events-none'}`
+      : activeDock === 'left'
+      ? `absolute top-0 bottom-0 left-0 z-40 transition-transform duration-200 mark-smooth-ease ${showFloatingBar ? 'translate-x-0' : '-translate-x-full pointer-events-none'}`
+      : `absolute top-0 bottom-0 right-0 z-40 transition-transform duration-200 mark-smooth-ease ${showFloatingBar ? 'translate-x-0' : 'translate-x-full pointer-events-none'}`
+    : 'relative z-30 flex-shrink-0';
+
+  const toolbarBorderClass =
+    activeDock === 'bottom'
+      ? 'border-t border-white/[0.08]'
+      : activeDock === 'left'
+      ? 'border-r border-white/[0.08]'
+      : activeDock === 'right'
+      ? 'border-l border-white/[0.08]'
+      : 'border-b border-white/[0.06]';
 
   return (
-    <div className={`w-full h-full flex flex-col bg-[#141212] text-stone-200 select-none overflow-hidden relative ${isFullscreen ? 'fixed inset-0 z-50' : ''}`}>
-      {/* 1. Sleek Mark PDF Studio Top Bar */}
-      <div className="h-11 w-full bg-[#1c1919] border-b border-white/[0.06] px-3 flex items-center justify-between z-30 flex-shrink-0">
-        {/* Left: Document Info & Page Controls */}
-        <div className="flex items-center space-x-2.5">
-          <div className="flex items-center space-x-1.5 font-medium text-xs text-stone-100 max-w-[200px]">
-            <FileText className="h-4 w-4 text-rose-400 flex-shrink-0" />
-            <span className="truncate" title={localDocTitle}>
-              {localDocTitle}
-            </span>
-          </div>
+    <div
+      ref={pdfRootRef}
+      className={`w-full h-full flex ${rootFlexClass} bg-[#141212] text-stone-200 select-none overflow-hidden ${
+        isFullscreen ? 'fixed inset-0 z-[9999] w-screen h-screen' : 'relative'
+      }`}
+    >
+      {/* Subtle proximity edge indicator when fullscreen menu bar is unpinned & hidden */}
+      {isFloatingBar && !showFloatingBar && (
+        <div
+          className={`absolute z-30 pointer-events-none rounded-full bg-white/25 backdrop-blur-sm transition-opacity duration-200 ${
+            activeDock === 'top'
+              ? 'top-1.5 left-1/2 -translate-x-1/2 h-1 w-20'
+              : activeDock === 'bottom'
+              ? 'bottom-1.5 left-1/2 -translate-x-1/2 h-1 w-20'
+              : activeDock === 'left'
+              ? 'left-1.5 top-1/2 -translate-y-1/2 w-1 h-20'
+              : 'right-1.5 top-1/2 -translate-y-1/2 w-1 h-20'
+          }`}
+        />
+      )}
 
-          <div className="h-4 w-[1px] bg-white/[0.08]" />
+      {/* 1. Sleek Mark PDF Studio Menu Bar (dockable to Top/Bottom/Left/Right & Pin/Unpin in Fullscreen) */}
+      <div
+        onMouseEnter={() => {
+          isHoveringToolbarRef.current = true;
+          if (hideToolbarTimerRef.current !== null) {
+            window.clearTimeout(hideToolbarTimerRef.current);
+            hideToolbarTimerRef.current = null;
+          }
+          if (isFloatingBar) setIsToolbarRevealed(true);
+        }}
+        onMouseLeave={() => {
+          isHoveringToolbarRef.current = false;
+          if (isFloatingBar && !isSearchOpen) {
+            hideToolbarTimerRef.current = window.setTimeout(() => {
+              hideToolbarTimerRef.current = null;
+              if (!isHoveringToolbarRef.current && !isSearchOpen) {
+                setIsToolbarRevealed(false);
+              }
+            }, 360);
+          }
+        }}
+        className={`${toolbarPositionClass} ${toolbarBorderClass} bg-[#1c1919]/95 backdrop-blur-xl shadow-xl ${
+          isVerticalBar
+            ? 'w-14 h-full py-2.5 px-1 flex flex-col items-center justify-between gap-2 overflow-y-auto overflow-x-hidden custom-scrollbar'
+            : 'h-11 w-full px-3 flex items-center justify-between'
+        }`}
+      >
+        {/* Left: Document Info & Page Controls */}
+        <div className={isVerticalBar ? 'flex flex-col items-center gap-1.5 w-full' : 'flex items-center space-x-2.5'}>
+          {!isVerticalBar && (
+            <>
+              <div className="flex items-center space-x-1.5 font-medium text-xs text-stone-100 max-w-[200px]">
+                <FileText className="h-4 w-4 text-rose-400 flex-shrink-0" />
+                <span className="truncate" title={localDocTitle}>
+                  {localDocTitle}
+                </span>
+              </div>
+              <div className="h-4 w-[1px] bg-white/[0.08]" />
+            </>
+          )}
 
           {/* Open Local PDF Button */}
           <button
@@ -1454,7 +2204,7 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
             title="Open local PDF from computer"
           >
             <FolderOpen className="h-3 w-3 text-amber-400" />
-            <span>Open</span>
+            {!isVerticalBar && <span>Open</span>}
           </button>
           <input
             ref={fileInputRef}
@@ -1464,33 +2214,39 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
             className="hidden"
           />
 
-          <div className="h-4 w-[1px] bg-white/[0.08]" />
+          {!isVerticalBar && <div className="h-4 w-[1px] bg-white/[0.08]" />}
 
           {/* Page Navigator: Page X of Y */}
-          <div className="flex items-center space-x-1 bg-white/[0.04] rounded-lg px-1.5 py-0.5 border border-white/[0.04]">
+          <div className={isVerticalBar ? 'flex flex-col items-center gap-0.5 bg-white/[0.04] rounded-lg p-1 border border-white/[0.04]' : 'flex items-center space-x-1 bg-white/[0.04] rounded-lg px-1.5 py-0.5 border border-white/[0.04]'}>
             <button
-              onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
-              disabled={currentPage <= 1}
+              onClick={() => {
+                const prevId = visiblePages[currentOrderIndex - 1];
+                if (prevId !== undefined) scrollToPage(prevId);
+              }}
+              disabled={currentOrderIndex <= 0}
               className="p-1 rounded hover:bg-white/[0.08] text-stone-400 hover:text-white disabled:opacity-30 cursor-pointer"
               title="Previous Page (ArrowLeft / PageUp)"
             >
-              <ChevronLeft className="h-3 w-3" />
+              {isVerticalBar ? <ChevronUp className="h-3 w-3" /> : <ChevronLeft className="h-3 w-3" />}
             </button>
-            <span className="text-[11px] font-mono text-stone-300 px-1">
-              {currentPage} / {pagesCount}
+            <span className="text-[10px] font-mono text-stone-300 px-0.5 text-center leading-tight">
+              {isVerticalBar ? `${currentOrderIndex + 1}/${visiblePages.length}` : `${currentOrderIndex + 1} / ${visiblePages.length}`}
             </span>
             <button
-              onClick={() => setCurrentPage((p) => Math.min(pagesCount, p + 1))}
-              disabled={currentPage >= pagesCount}
+              onClick={() => {
+                const nextId = visiblePages[currentOrderIndex + 1];
+                if (nextId !== undefined) scrollToPage(nextId);
+              }}
+              disabled={currentOrderIndex >= visiblePages.length - 1}
               className="p-1 rounded hover:bg-white/[0.08] text-stone-400 hover:text-white disabled:opacity-30 cursor-pointer"
               title="Next Page (ArrowRight / PageDown)"
             >
-              <ChevronRight className="h-3 w-3" />
+              {isVerticalBar ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
             </button>
           </div>
 
           {/* Zoom & View Fit Controls */}
-          <div className="flex items-center space-x-1 bg-white/[0.04] rounded-lg px-1.5 py-0.5 border border-white/[0.04]">
+          <div className={isVerticalBar ? 'flex flex-col items-center gap-0.5 bg-white/[0.04] rounded-lg p-1 border border-white/[0.04]' : 'flex items-center space-x-1 bg-white/[0.04] rounded-lg px-1.5 py-0.5 border border-white/[0.04]'}>
             <button
               onClick={() => setZoom((z) => Math.max(0.3, parseFloat((z - 0.1).toFixed(1))))}
               className="p-1 rounded hover:bg-white/[0.08] text-stone-400 hover:text-white cursor-pointer"
@@ -1500,8 +2256,8 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
             </button>
             <button
               onClick={() => setZoom(1.0)}
-              className="text-[11px] font-mono text-stone-300 hover:text-white px-1 min-w-[36px] text-center cursor-pointer rounded hover:bg-white/[0.06]"
-              title="Click to reset to 100% (Hold Ctrl + Wheel to zoom)"
+              className="text-[10px] font-mono text-stone-300 hover:text-white px-0.5 min-w-[32px] text-center cursor-pointer rounded hover:bg-white/[0.06]"
+              title="Click to reset to 100% (Pinch or Ctrl + Wheel to zoom)"
             >
               {Math.round(zoom * 100)}%
             </button>
@@ -1512,26 +2268,30 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
             >
               <ZoomIn className="h-3 w-3" />
             </button>
-            <div className="h-3 w-[1px] bg-white/[0.08] mx-0.5" />
-            <button
-              onClick={handleFitWidth}
-              className="px-1.5 py-0.5 rounded hover:bg-white/[0.08] text-[10px] text-stone-300 hover:text-white cursor-pointer font-sans"
-              title="Fit to Container Width"
-            >
-              Fit Width
-            </button>
-            <button
-              onClick={handleFitPage}
-              className="px-1.5 py-0.5 rounded hover:bg-white/[0.08] text-[10px] text-stone-400 hover:text-white cursor-pointer font-sans"
-              title="Fit Entire Page"
-            >
-              Fit Page
-            </button>
+            {!isVerticalBar && (
+              <>
+                <div className="h-3 w-[1px] bg-white/[0.08] mx-0.5" />
+                <button
+                  onClick={handleFitWidth}
+                  className="px-1.5 py-0.5 rounded hover:bg-white/[0.08] text-[10px] text-stone-300 hover:text-white cursor-pointer font-sans"
+                  title="Fit to Container Width"
+                >
+                  Fit Width
+                </button>
+                <button
+                  onClick={handleFitPage}
+                  className="px-1.5 py-0.5 rounded hover:bg-white/[0.08] text-[10px] text-stone-400 hover:text-white cursor-pointer font-sans"
+                  title="Fit Entire Page"
+                >
+                  Fit Page
+                </button>
+              </>
+            )}
           </div>
         </div>
 
         {/* Center: Interactive Annotation & Drawing Tools */}
-        <div className="flex items-center space-x-1 bg-white/[0.03] p-1 rounded-xl border border-white/[0.05]">
+        <div className={isVerticalBar ? 'flex flex-col items-center gap-1 bg-white/[0.03] p-1 rounded-xl border border-white/[0.05]' : 'flex items-center space-x-1 bg-white/[0.03] p-1 rounded-xl border border-white/[0.05]'}>
           {/* Select / Cursor */}
           <button
             onClick={() => setActiveTool('select')}
@@ -1611,7 +2371,7 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
 
           {/* Color Palette for Active Drawing */}
           {(activeTool === 'pen' || activeTool === 'highlighter' || activeTool === 'rect' || activeTool === 'circle') && (
-            <div className="flex items-center space-x-1 pl-1.5 ml-1 border-l border-white/[0.08]">
+            <div className={isVerticalBar ? 'flex flex-col items-center gap-1 pt-1.5 mt-1 border-t border-white/[0.08]' : 'flex items-center space-x-1 pl-1.5 ml-1 border-l border-white/[0.08]'}>
               {(activeTool === 'highlighter' ? HIGHLIGHTER_COLORS : PEN_COLORS).map((c) => (
                 <button
                   key={c}
@@ -1625,7 +2385,7 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
             </div>
           )}
 
-          <div className="h-4 w-[1px] bg-white/[0.08] mx-1" />
+          <div className={isVerticalBar ? 'w-5 h-[1px] bg-white/[0.08] my-0.5' : 'h-4 w-[1px] bg-white/[0.08] mx-1'} />
 
           {/* Undo / Redo */}
           <button
@@ -1646,8 +2406,8 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
           </button>
         </div>
 
-        {/* Right: Studio Utilities (Rotate, Spread, Search, OCR, Pages, Convert, Download, Print) */}
-        <div className="flex items-center space-x-1">
+        {/* Right: Studio Utilities (Rotate, Spread, Search, OCR, Pages, Download, Print, Fullscreen Dock/Pin) */}
+        <div className={isVerticalBar ? 'flex flex-col items-center gap-1 w-full' : 'flex items-center space-x-1'}>
           {/* Rotate 90° CW */}
           <button
             onClick={() => handleRotate(true)}
@@ -1659,11 +2419,11 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
 
           {/* Two Page Spread Toggle */}
           <button
-            onClick={() => setViewMode((m) => (m === 'single' ? 'two-page' : 'single'))}
+            onClick={toggleTwoPageView}
             className={`p-1.5 rounded hover:bg-white/[0.08] transition-colors cursor-pointer ${
               viewMode === 'two-page' ? 'text-purple-300 bg-purple-500/20' : 'text-stone-400 hover:text-stone-200'
             }`}
-            title="Two-Page Spread View"
+            title={viewMode === 'two-page' ? 'Switch to Single-Page View' : 'Two-Page Spread View'}
           >
             <BookOpen className="h-3.5 w-3.5" />
           </button>
@@ -1683,30 +2443,48 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
           <button
             onClick={handleRunOCR}
             disabled={isOcrRunning}
-            className="px-2 py-1 rounded bg-white/[0.05] hover:bg-white/[0.1] text-[11px] text-stone-300 hover:text-white border border-white/[0.06] flex items-center space-x-1 cursor-pointer"
+            className={isVerticalBar ? 'p-1.5 rounded bg-white/[0.05] hover:bg-white/[0.1] text-[9.5px] text-stone-300 hover:text-white border border-white/[0.06] cursor-pointer' : 'px-2 py-1 rounded bg-white/[0.05] hover:bg-white/[0.1] text-[11px] text-stone-300 hover:text-white border border-white/[0.06] flex items-center space-x-1 cursor-pointer'}
             title="OCR: Convert image/scanned pages to editable text"
           >
-            <span>{isOcrRunning ? 'Scanning...' : 'OCR'}</span>
+            <span>{isOcrRunning ? '...' : 'OCR'}</span>
           </button>
 
           {/* Page Manipulation Studio (Merge, Split, Extract) */}
           <button
             onClick={() => setShowPageManager(true)}
-            className="px-2 py-1 rounded bg-white/[0.05] hover:bg-white/[0.1] text-[11px] text-stone-300 hover:text-white border border-white/[0.06] flex items-center space-x-1 cursor-pointer"
-            title="Page Manipulation: Merge, Split, Delete"
+            className={isVerticalBar ? 'p-1.5 rounded bg-white/[0.05] hover:bg-white/[0.1] text-stone-300 hover:text-white border border-white/[0.06] cursor-pointer' : 'px-2 py-1 rounded bg-white/[0.05] hover:bg-white/[0.1] text-[11px] text-stone-300 hover:text-white border border-white/[0.06] flex items-center space-x-1 cursor-pointer'}
+            title="Page Manipulation: Jump, Reorder, Rotate, Delete"
           >
             <Layers className="h-3 w-3" />
-            <span>Pages</span>
+            {!isVerticalBar && <span>Pages</span>}
           </button>
 
           {/* Download PDF */}
           <button
             onClick={handleDownload}
-            disabled={isExportingPdf}
-            className="p-1.5 rounded hover:bg-white/[0.08] text-stone-300 hover:text-white cursor-pointer disabled:opacity-40"
-            title={isExportingPdf ? 'Exporting PDF...' : 'Download PDF Document'}
+            disabled={isExportingPdf || !pdfDoc}
+            className={`p-1.5 rounded hover:bg-white/[0.08] cursor-pointer disabled:opacity-40 transition-colors ${
+              downloadFeedback === 'saved'
+                ? 'text-emerald-400 bg-emerald-500/15'
+                : downloadFeedback === 'error'
+                ? 'text-rose-400 bg-rose-500/15'
+                : 'text-stone-300 hover:text-white'
+            }`}
+            title={
+              isExportingPdf
+                ? 'Saving PDF...'
+                : downloadFeedback === 'saved'
+                ? 'Saved to Downloads!'
+                : downloadFeedback === 'error'
+                ? 'Failed to save PDF'
+                : 'Download PDF Document (Ctrl+S)'
+            }
           >
-            <Download className={`h-3.5 w-3.5 ${isExportingPdf ? 'animate-bounce text-purple-400' : ''}`} />
+            {downloadFeedback === 'saved' ? (
+              <Check className="h-3.5 w-3.5" />
+            ) : (
+              <Download className={`h-3.5 w-3.5 ${isExportingPdf ? 'animate-bounce text-purple-400' : ''}`} />
+            )}
           </button>
 
           {/* Print PDF */}
@@ -1719,11 +2497,59 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
             <Printer className={`h-3.5 w-3.5 ${isPrinting ? 'animate-pulse text-amber-400' : ''}`} />
           </button>
 
+          {/* Fullscreen-only: Dock alignment (Top/Bottom/Left/Right) + Pin/Unpin */}
+          {isFullscreen && (
+            <>
+              <div className={isVerticalBar ? 'w-5 h-[1px] bg-white/[0.1] my-0.5' : 'h-4 w-[1px] bg-white/[0.1] mx-1'} />
+              <div
+                className={isVerticalBar ? 'flex flex-col items-center gap-0.5 bg-white/[0.04] rounded-lg p-0.5 border border-white/[0.06]' : 'flex items-center space-x-0.5 bg-white/[0.04] rounded-lg p-0.5 border border-white/[0.06]'}
+                title="Align fullscreen toolbar"
+              >
+                {([
+                  { id: 'top', icon: PanelTop, label: 'Dock Top' },
+                  { id: 'bottom', icon: PanelBottom, label: 'Dock Bottom' },
+                  { id: 'left', icon: PanelLeft, label: 'Dock Left' },
+                  { id: 'right', icon: PanelRight, label: 'Dock Right' },
+                ] as const).map(({ id, icon: Icon, label }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => changeToolbarDock(id)}
+                    className={`p-1 rounded transition-colors cursor-pointer ${
+                      toolbarDock === id
+                        ? 'bg-purple-500/30 text-purple-200'
+                        : 'text-stone-400 hover:text-white hover:bg-white/[0.08]'
+                    }`}
+                    title={label}
+                  >
+                    <Icon className="h-3 w-3" />
+                  </button>
+                ))}
+              </div>
+              <button
+                type="button"
+                onClick={toggleToolbarPinned}
+                className={`p-1.5 rounded hover:bg-white/[0.08] cursor-pointer transition-colors ${
+                  isToolbarPinned ? 'text-amber-300 bg-amber-500/15' : 'text-stone-400 hover:text-stone-200'
+                }`}
+                title={
+                  isToolbarPinned
+                    ? 'Unpin menu bar (auto-hide on mouse away, show on edge hover)'
+                    : 'Pin menu bar'
+                }
+              >
+                {isToolbarPinned ? <Pin className="h-3.5 w-3.5" /> : <PinOff className="h-3.5 w-3.5" />}
+              </button>
+            </>
+          )}
+
           {/* Fullscreen */}
           <button
-            onClick={() => setIsFullscreen((f) => !f)}
-            className="p-1.5 rounded hover:bg-white/[0.08] text-stone-400 hover:text-stone-200 cursor-pointer"
-            title="Toggle Fullscreen (F11)"
+            onClick={toggleFullscreen}
+            className={`p-1.5 rounded hover:bg-white/[0.08] cursor-pointer transition-colors ${
+              isFullscreen ? 'text-purple-300 bg-purple-500/20' : 'text-stone-400 hover:text-stone-200'
+            }`}
+            title={isFullscreen ? 'Exit Fullscreen (Esc / F11)' : 'Toggle Fullscreen (F11)'}
           >
             {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
           </button>
@@ -1798,6 +2624,7 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
       {/* 2. Main Document Viewport: Clean, Hardware Accelerated HTML5 Canvas */}
       <div
         ref={containerRef}
+        onScroll={handleViewportScroll}
         className="flex-1 w-full overflow-auto bg-[#0f0d0d] p-6 flex justify-center items-start custom-scrollbar relative"
       >
         {isLoadingDoc ? (
@@ -1817,21 +2644,27 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
           </div>
         ) : (
           <div
-            className={`flex gap-6 transition-all duration-200 ${
-              viewMode === 'two-page' ? 'flex-row' : 'flex-col items-center'
+            className={`transition-all duration-200 ${
+              viewMode === 'two-page'
+                ? 'grid grid-cols-2 gap-5 items-start justify-items-center'
+                : 'flex flex-col items-center gap-6'
             }`}
           >
             {visiblePages.map((pNum) => {
               const rot = rotations[pNum] || 0;
               const pageNotes = notes.filter((n) => n.page === pNum);
 
-              const dims = pageDimensions[pNum] || { width: 595, height: 842 };
+              const dims = pageDimensions[pNum] || pageDimensions[1] || { width: 595, height: 842 };
               const baseWidth = (dims.width || 595) * zoom;
               const baseHeight = (dims.height || 842) * zoom;
 
               return (
                 <div
                   key={pNum}
+                  data-page-num={pNum}
+                  ref={(el) => {
+                    pageContainerRefs.current[pNum] = el;
+                  }}
                   style={{
                     width: `${baseWidth}px`,
                     height: `${baseHeight}px`,
@@ -1882,21 +2715,21 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
                     ref={(el) => {
                       textLayerRefs.current[pNum] = el;
                     }}
-                    className="textLayer absolute top-0 left-0 z-10"
+                    className={`textLayer absolute top-0 left-0 z-10 ${
+                      activeTool === 'select' ? 'pointer-events-auto select-text' : 'pointer-events-none select-none'
+                    }`}
                     style={{
                       width: `${baseWidth}px`,
                       height: `${baseHeight}px`
                     }}
                   />
 
-                  {/* Annotations & Hyperlinks Layer */}
+                  {/* Annotations & Hyperlinks Layer (container pointer-events-none so text underneath is selectable!) */}
                   <div
                     ref={(el) => {
                       annotationLayerRefs.current[pNum] = el;
                     }}
-                    className={`annotationLayer absolute top-0 left-0 z-15 ${
-                      activeTool === 'select' ? 'pointer-events-auto' : 'pointer-events-none'
-                    }`}
+                    className="annotationLayer absolute top-0 left-0 z-15 pointer-events-none"
                     style={{
                       width: `${baseWidth}px`,
                       height: `${baseHeight}px`
@@ -2016,9 +2849,28 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
           <div className="flex items-center justify-between border-b border-white/[0.06] pb-2 mb-2">
             <div className="flex items-center space-x-2">
               <FileText className="h-4 w-4 text-purple-400" />
-              <span className="font-semibold text-xs text-white">OCR Extracted Text (Optical Character Recognition)</span>
+              <span className="font-semibold text-xs text-white">Full Document OCR / Extracted Text</span>
             </div>
             <div className="flex items-center space-x-2">
+              <button
+                onClick={() => {
+                  const blob = new Blob([ocrText], { type: 'text/plain;charset=utf-8' });
+                  const url = URL.createObjectURL(blob);
+                  const a = document.createElement('a');
+                  a.href = url;
+                  const base = localDocTitle.replace(/\.pdf$/i, '') || 'document';
+                  a.download = `${base}-extracted.txt`;
+                  document.body.appendChild(a);
+                  a.click();
+                  document.body.removeChild(a);
+                  setTimeout(() => URL.revokeObjectURL(url), 1000);
+                }}
+                className="px-2.5 py-1 rounded bg-white/[0.06] hover:bg-white/[0.1] text-xs text-stone-200 flex items-center space-x-1 cursor-pointer"
+                title="Save extracted text as .txt"
+              >
+                <Download className="h-3 w-3" />
+                <span>Save .txt</span>
+              </button>
               <button
                 onClick={() => {
                   navigator.clipboard.writeText(ocrText);
@@ -2028,7 +2880,7 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
                 className="px-2.5 py-1 rounded bg-white/[0.06] hover:bg-white/[0.1] text-xs text-stone-200 flex items-center space-x-1 cursor-pointer"
               >
                 {copiedNotification ? <Check className="h-3 w-3 text-emerald-400" /> : <Copy className="h-3 w-3" />}
-                <span>{copiedNotification ? 'Copied' : 'Copy Text'}</span>
+                <span>{copiedNotification ? 'Copied' : 'Copy All'}</span>
               </button>
               <button onClick={() => setOcrText(null)} className="p-1 text-stone-400 hover:text-white cursor-pointer">
                 <X className="h-4 w-4" />
@@ -2051,41 +2903,102 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
               <div className="flex items-center space-x-2">
                 <Layers className="h-4 w-4 text-rose-400" />
                 <h3 className="font-semibold text-sm text-white">Page Manipulation Studio</h3>
+                <span className="text-[10.5px] text-stone-500">Click to jump · Drag or use arrows to reorder</span>
               </div>
               <button onClick={() => setShowPageManager(false)} className="text-stone-400 hover:text-white cursor-pointer">
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="grid grid-cols-4 gap-2.5 max-h-60 overflow-y-auto p-1 custom-scrollbar">
-              {Array.from({ length: pagesCount }, (_, i) => i + 1).map((p) => (
+            <div className="grid grid-cols-4 gap-2.5 max-h-72 overflow-y-auto p-1 custom-scrollbar">
+              {visiblePages.map((p, idx) => (
                 <div
                   key={p}
-                  className={`p-2.5 rounded-xl border flex flex-col items-center justify-between text-xs space-y-2 transition-all ${
-                    currentPage === p ? 'border-purple-500 bg-purple-500/10' : 'border-white/[0.06] bg-white/[0.02]'
+                  draggable
+                  onDragStart={(e) => {
+                    setDraggedPageId(p);
+                    e.dataTransfer.effectAllowed = 'move';
+                    try { e.dataTransfer.setData('text/plain', String(p)); } catch {}
+                  }}
+                  onDragOver={(e) => {
+                    if (draggedPageId === null || draggedPageId === p) return;
+                    e.preventDefault();
+                    e.dataTransfer.dropEffect = 'move';
+                    if (dropTargetPageId !== p) setDropTargetPageId(p);
+                  }}
+                  onDrop={(e) => {
+                    e.preventDefault();
+                    const src = draggedPageId ?? Number(e.dataTransfer.getData('text/plain'));
+                    if (src && src !== p) handleReorderPage(src, p);
+                    setDraggedPageId(null);
+                    setDropTargetPageId(null);
+                  }}
+                  onDragEnd={() => {
+                    setDraggedPageId(null);
+                    setDropTargetPageId(null);
+                  }}
+                  className={`p-2.5 rounded-xl border flex flex-col items-center justify-between text-xs space-y-2 transition-all cursor-grab active:cursor-grabbing ${
+                    draggedPageId === p
+                      ? 'opacity-40 scale-95'
+                      : dropTargetPageId === p
+                      ? 'border-purple-400 bg-purple-500/20 ring-2 ring-purple-400/50'
+                      : currentPage === p
+                      ? 'border-purple-500 bg-purple-500/10'
+                      : 'border-white/[0.06] bg-white/[0.02] hover:bg-white/[0.05]'
                   }`}
                 >
-                  <div
+                  <button
+                    type="button"
                     onClick={() => {
-                      setCurrentPage(p);
                       setShowPageManager(false);
+                      requestAnimationFrame(() => {
+                        requestAnimationFrame(() => {
+                          scrollToPage(p);
+                        });
+                      });
                     }}
-                    className="h-16 w-12 bg-white rounded shadow text-[9px] text-stone-700 flex items-center justify-center font-bold cursor-pointer hover:ring-2 hover:ring-purple-400"
+                    className="h-16 w-12 bg-white rounded shadow text-[9px] text-stone-700 flex flex-col items-center justify-center font-bold cursor-pointer hover:ring-2 hover:ring-purple-400 transition-all"
+                    title={`Jump to Page ${idx + 1}${p !== idx + 1 ? ` (Original P.${p})` : ''}`}
                   >
-                    P. {p}
-                  </div>
-                  <span className="font-mono text-[10px] text-stone-400">Page {p}</span>
-                  <div className="flex items-center space-x-1">
+                    <span>#{idx + 1}</span>
+                    {p !== idx + 1 && (
+                      <span className="text-[7.5px] text-stone-400 font-normal">was {p}</span>
+                    )}
+                  </button>
+                  <span className="font-mono text-[10px] text-stone-400">
+                    Page {idx + 1}
+                  </span>
+                  <div className="flex items-center space-x-0.5">
                     <button
-                      onClick={() => handleRotate(true)}
+                      type="button"
+                      onClick={() => handleMovePageStep(p, -1)}
+                      disabled={idx === 0}
+                      className="p-1 rounded hover:bg-white/[0.1] text-stone-400 hover:text-stone-200 disabled:opacity-20 cursor-pointer"
+                      title="Move Left / Earlier"
+                    >
+                      <ChevronLeft className="h-2.5 w-2.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleMovePageStep(p, 1)}
+                      disabled={idx === visiblePages.length - 1}
+                      className="p-1 rounded hover:bg-white/[0.1] text-stone-400 hover:text-stone-200 disabled:opacity-20 cursor-pointer"
+                      title="Move Right / Later"
+                    >
+                      <ChevronRight className="h-2.5 w-2.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleRotate(true, p)}
                       className="p-1 rounded hover:bg-white/[0.1] text-stone-400 hover:text-stone-200 cursor-pointer"
-                      title="Rotate Page"
+                      title="Rotate This Page"
                     >
                       <RotateCw className="h-2.5 w-2.5" />
                     </button>
                     <button
+                      type="button"
                       onClick={() => handleDeletePage(p)}
-                      disabled={pagesCount <= 1}
+                      disabled={visiblePages.length <= 1}
                       className="p-1 rounded hover:bg-red-500/20 text-stone-400 hover:text-red-400 disabled:opacity-20 cursor-pointer"
                       title="Delete Page"
                     >
@@ -2096,14 +3009,29 @@ export const PDFStudio: React.FC<PDFStudioProps> = ({
               ))}
             </div>
 
-            <div className="flex items-center justify-between pt-2 border-t border-white/[0.06]">
-              <button
-                onClick={handleAddBlankPage}
-                className="px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] text-xs text-stone-200 flex items-center space-x-1.5 cursor-pointer"
-              >
-                <Plus className="h-3.5 w-3.5" />
-                <span>Add Blank Page</span>
-              </button>
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-white/[0.06]">
+              <div className="flex items-center space-x-2">
+                <button
+                  type="button"
+                  onClick={handleAddBlankPage}
+                  className="px-3 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.1] text-xs text-stone-200 flex items-center space-x-1.5 cursor-pointer"
+                >
+                  <Plus className="h-3.5 w-3.5" />
+                  <span>Add Blank Page</span>
+                </button>
+                {isPageOrderModified && pdfDoc && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setPageOrder(Array.from({ length: pdfDoc.numPages }, (_, i) => i + 1));
+                      setPagesCount(pdfDoc.numPages);
+                    }}
+                    className="px-2.5 py-1.5 rounded-lg bg-white/[0.04] hover:bg-white/[0.08] text-xs text-stone-400 hover:text-white cursor-pointer"
+                  >
+                    Reset Order
+                  </button>
+                )}
+              </div>
 
               <div className="flex items-center space-x-2">
                 <button

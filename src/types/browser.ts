@@ -288,6 +288,13 @@ declare global {
       // Downloads API
       getDownloads?: () => Promise<DownloadsData>;
       startDownload?: (url: string) => Promise<boolean>;
+      savePdfDownload?: (
+        fileName: string,
+        base64Data: string
+      ) => Promise<{ ok: boolean; cancelled?: boolean; fileName?: string; savePath?: string; error?: string }>;
+      fetchRemotePdf?: (
+        url: string
+      ) => Promise<{ ok: boolean; base64Data?: string; fileName?: string; error?: string }>;
       pauseDownload?: (id: string) => Promise<boolean>;
       resumeDownload?: (id: string) => Promise<boolean>;
       cancelDownload?: (id: string) => Promise<boolean>;
@@ -298,6 +305,7 @@ declare global {
       removeDownloadHistoryItem?: (id: string) => Promise<boolean>;
       onDownloadProgress?: (callback: (data: DownloadItemInfo) => void) => () => void;
       onDownloadComplete?: (callback: (data: DownloadItemInfo) => void) => () => void;
+      onDownloadTabStarted?: (callback: (tabId: string) => void) => () => void;
 
       // Browsing History API
       getHistory?: () => Promise<HistoryItem[]>;
@@ -339,6 +347,8 @@ declare global {
       onReturnToHome?: (callback: (tabId: string) => void) => () => void;
       onCloseTab?: (callback: (tabId: string) => void) => () => void;
       onGlobalPointerDown?: (callback: () => void) => () => void;
+      onSearchSelection?: (callback: (text: string) => void) => () => void;
+      readClipboardText?: () => Promise<string>;
 
       // PWA / App Launcher, Print, Zoom, Site Permissions, Default Browser, Crash Recovery
       installPageAsApp?: (data: { url: string; title: string; icon?: string }) => Promise<{ success: boolean; error?: string }>;

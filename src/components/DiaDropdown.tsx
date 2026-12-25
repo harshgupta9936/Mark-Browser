@@ -159,7 +159,11 @@ export const DiaDropdown: React.FC<DiaDropdownProps> = ({
                     >
                       {/* Favicon or custom icon */}
                       {tab.customIcon ? (
-                        <span className="h-4 w-4 flex-shrink-0 flex items-center justify-center text-xs">{tab.customIcon}</span>
+                        /^(data:image\/|https?:\/\/)/i.test(tab.customIcon) ? (
+                          <img src={tab.customIcon} alt="" className="h-4 w-4 flex-shrink-0 rounded-sm object-contain" />
+                        ) : (
+                          <span className="h-4 w-4 flex-shrink-0 flex items-center justify-center text-xs">{tab.customIcon}</span>
+                        )
                       ) : isGmail ? (
                         <div className="h-4 w-4 flex-shrink-0 flex items-center justify-center">
                           <svg className="h-3.5 w-3.5" viewBox="0 0 24 24">
@@ -224,7 +228,11 @@ export const DiaDropdown: React.FC<DiaDropdownProps> = ({
                       className="w-full flex items-center space-x-2 px-2 py-1.5 rounded-lg text-left hover:bg-white/[0.05] text-stone-300 hover:text-white transition-colors"
                     >
                       {tab.customIcon ? (
-                        <span className="h-4 w-4 flex-shrink-0 flex items-center justify-center text-xs">{tab.customIcon}</span>
+                        /^(data:image\/|https?:\/\/)/i.test(tab.customIcon) ? (
+                          <img src={tab.customIcon} alt="" className="h-4 w-4 flex-shrink-0 rounded-sm object-contain" />
+                        ) : (
+                          <span className="h-4 w-4 flex-shrink-0 flex items-center justify-center text-xs">{tab.customIcon}</span>
+                        )
                       ) : isGmail ? (
                         <div className="h-4 w-4 flex-shrink-0 flex items-center justify-center">
                           <svg className="h-3.5 w-3.5" viewBox="0 0 24 24">

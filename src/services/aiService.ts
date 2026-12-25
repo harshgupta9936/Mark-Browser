@@ -6,11 +6,81 @@ import {
   getProviderPreset,
   loadAiConfig,
 } from './aiProviders';
+import { isPdfUrlOrTab } from './pdfTextCache';
 
 const DEFAULT_SYSTEM_PROMPT = `You are Mark, an AI-native browser assistant.
-You synthesize information across the user's open tabs to answer questions, compare data, find links, and produce crisp insights.
+You synthesize information across the user's open tabs (including web pages and full PDFs) to answer questions, compare data, find links, and produce crisp insights.
 Always cite which tab or URL you got specific facts from (e.g. "[Tab 1: Title]").
 If the tabs don't contain the answer, state that clearly and provide helpful reasoning based on general knowledge.`;
+
+const GENERAL_SYSTEM_PROMPT = `You are Mark, a fast, helpful AI assistant built into Mark Browser.
+Answer the user's question clearly, accurately, and concisely.`;
+
+const STOPWORDS = new Set([
+  'what', 'when', 'where', 'which', 'who', 'whom', 'whose', 'why', 'how',
+  'the', 'and', 'for', 'with', 'from', 'that', 'this', 'these', 'those',
+  'have', 'has', 'had', 'were', 'was', 'are', 'been', 'being', 'will',
+  'would', 'could', 'should', 'about', 'into', 'over', 'after', 'before',
+  'between', 'under', 'again', 'then', 'once', 'here', 'there', 'only',
+  'also', 'just', 'like', 'make', 'more', 'some', 'very', 'your', 'mine',
+  'tell', 'give', 'show', 'find', 'explain', 'write', 'create', 'help',
+]);
+
+const TAB_CUE_REGEX =
+  /\b(tab|tabs|page|pages|pdf|pdfs|document|documents|doc|docs|paper|article|video|youtube|site|website|webpage|link|url|reference|references|citation|citations|bibliography|section|chapter|paragraph|quote|table|figure|author|authors|conclusion|abstract|intro|introduction|acknowledgement|acknowledgements|summary|summarize|summarise|compare|difference|differences|takeaway|takeaways|highlight|highlights|outline|mentioned|says|said|listed|according|attached|open|opened|reading|watching)\b/i;
+
+const GREETING_REGEX =
+  /^(hi|hello|hey|yo|sup|good\s+(morning|afternoon|evening|night)|thanks|thank\s+you|thx|ok|okay|cool|nice|great|awesome|got\s+it|bye|goodbye)[!.?,\s]*$/i;
+
+export function shouldUseTabContext(query: string, tabs: Tab[]): boolean {
+  const trimmed = query.trim();
+  if (!trimmed || tabs.length === 0) return false;
+  if (GREETING_REGEX.test(trimmed)) return false;
+
+  // Explicit reference to tabs, PDFs, pages, sections, citations, summaries, etc.
+  if (TAB_CUE_REGEX.test(trimmed)) return true;
+
+  // Check if query shares meaningful keywords with any selected tab's title
+  const words = trimmed
+    .toLowerCase()
+    .replace(/[^a-z0-9\s-]/g, ' ')
+    .split(/\s+/)
+    .filter((w) => w.length >= 4 && !STOPWORDS.has(w));
+
+  if (words.length > 0) {
+    const titlesBlob = tabs
+      .map((t) => `${t.customTitle || ''} ${t.title || ''} ${t.url || ''}`.toLowerCase())
+      .join(' ');
+    if (words.some((w) => titlesBlob.includes(w))) {
+      return true;
+    }
+
+    // Check strong phrase/keyword match against cached extracted text (only if already in memory)
+    const hitCount = tabs.reduce((acc, t) => {
+      const txt = (t.extractedText || '').toLowerCase();
+      if (!txt) return acc;
+      return acc + words.filter((w) => txt.includes(w)).length;
+    }, 0);
+    // Require at least 2 keyword hits in page text (avoid triggering on generic words)
+    if (hitCount >= 2) return true;
+  }
+
+  return false;
+}
+
+function buildTabContextText(tab: Tab, maxChars: number): string {
+  const raw = tab.extractedText || '';
+  if (!raw) return 'No content available';
+  const isPdf = isPdfUrlOrTab(tab) || raw.includes('--- Page ');
+  // PDFs commonly have References / Conclusions at the very end, so give them a larger budget
+  // and preserve both beginning and end when truncating.
+  const limit = isPdf ? Math.max(maxChars, 28000) : maxChars;
+  if (raw.length <= limit) return raw;
+  const headSize = Math.floor(limit * 0.6);
+  const tailSize = limit - headSize;
+  const omitted = raw.length - headSize - tailSize;
+  return `${raw.slice(0, headSize)}\n\n[... ${omitted.toLocaleString()} middle characters omitted to fit context budget ...]\n\n${raw.slice(-tailSize)}`;
+}
 
 export class AIService {
   static async chatWithTabs(
@@ -18,29 +88,42 @@ export class AIService {
     tabs: Tab[],
     history: ChatMessage[],
     _settings: AppSettings,
-    configOverride?: AiConfig
-  ): Promise<{ response: string; sources: ChatSource[]; providerLabel?: string }> {
+    configOverride?: AiConfig,
+    options?: { skipTabContext?: boolean }
+  ): Promise<{
+    response: string;
+    sources: ChatSource[];
+    providerLabel?: string;
+    usedTabContext?: boolean;
+  }> {
     const config = configOverride || (await loadAiConfig());
     const preset = getProviderPreset(config.provider);
     const maxChars = config.maxCharsPerTab || 4000;
+    const skipContext = Boolean(options?.skipTabContext);
 
-    // Collect context from tabs
-    const validTabs = tabs.filter((t) => t.extractedText && t.extractedText.trim().length > 0);
+    // Collect context from tabs unless fast off-topic bypass is active
+    const validTabs = skipContext
+      ? []
+      : tabs.filter((t) => t.extractedText && t.extractedText.trim().length > 0);
     const sources: ChatSource[] = validTabs.map((t) => ({
       tabId: t.id,
-      title: t.title || 'Untitled Tab',
+      title: t.customTitle || t.title || 'Untitled Tab',
       url: t.url,
       excerpt: t.extractedText ? t.extractedText.slice(0, 150) + '...' : undefined,
     }));
 
     const tabsContext = validTabs
       .map((t, idx) => {
-        const truncatedText = t.extractedText ? t.extractedText.slice(0, maxChars) : 'No content available';
-        return `--- TAB [${idx + 1}]: "${t.title}" (${t.url}) ---\n${truncatedText}\n`;
+        const isPdf = isPdfUrlOrTab(t);
+        const label = isPdf ? 'PDF' : 'TAB';
+        const snippet = buildTabContextText(t, maxChars);
+        return `--- ${label} [${idx + 1}]: "${t.customTitle || t.title}" (${t.url}) ---\n${snippet}\n`;
       })
       .join('\n\n');
 
-    const systemPrompt = config.systemPrompt?.trim() || DEFAULT_SYSTEM_PROMPT;
+    const systemPrompt = skipContext
+      ? GENERAL_SYSTEM_PROMPT
+      : config.systemPrompt?.trim() || DEFAULT_SYSTEM_PROMPT;
 
     let providerError: string | null = null;
     if (preset.id !== 'demo') {
@@ -83,6 +166,7 @@ export class AIService {
             response: res.content,
             sources,
             providerLabel: `${preset.shortName} · ${model}`,
+            usedTabContext: validTabs.length > 0,
           };
         }
         providerError = `${preset.name} error: ${res.error || 'Request failed'}`;
@@ -93,7 +177,7 @@ export class AIService {
     if (providerError) {
       fallback.response = `⚠️ ${providerError}\n\n---\n\n` + fallback.response;
     }
-    return { ...fallback, providerLabel: 'Local Mode' };
+    return { ...fallback, providerLabel: 'Local Mode', usedTabContext: validTabs.length > 0 };
   }
 
   static async summarizePage(tab: Tab, _settings: AppSettings): Promise<string> {

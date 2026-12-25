@@ -13,6 +13,7 @@ import {
   X,
   XCircle,
   BookmarkPlus,
+  BookmarkMinus,
   ExternalLink
 } from 'lucide-react';
 
@@ -25,6 +26,7 @@ export interface TabContextMenuState {
   hasBeenOpened?: boolean;
   hasUrl?: boolean;
   isMuted?: boolean;
+  isBookmarked?: boolean;
 }
 
 interface TabContextMenuProps {
@@ -212,10 +214,16 @@ export const TabContextMenu: React.FC<TabContextMenuProps> = ({
               onAddToBookmarks?.(state.tabId);
               onClose();
             }}
-            className="w-full px-2.5 py-1.5 rounded-lg flex items-center space-x-2.5 hover:bg-white/[0.08] text-stone-300 hover:text-white transition-colors cursor-pointer"
+            className={`w-full px-2.5 py-1.5 rounded-lg flex items-center space-x-2.5 hover:bg-white/[0.08] transition-colors cursor-pointer ${
+              state.isBookmarked ? 'text-rose-300 hover:text-rose-200' : 'text-stone-300 hover:text-white'
+            }`}
           >
-            <BookmarkPlus className="h-3.5 w-3.5 text-amber-400 shrink-0" />
-            <span>Add to bookmarks...</span>
+            {state.isBookmarked ? (
+              <BookmarkMinus className="h-3.5 w-3.5 text-rose-400 shrink-0" />
+            ) : (
+              <BookmarkPlus className="h-3.5 w-3.5 text-amber-400 shrink-0" />
+            )}
+            <span>{state.isBookmarked ? 'Remove from bookmarks' : 'Add to bookmarks...'}</span>
           </button>
 
           <button

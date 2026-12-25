@@ -47,11 +47,11 @@ Always grab the newest build from **[Releases (Latest)](https://github.com/harsh
 
 ## Features
 
-- **Cross-Tab AI Chat** — Ask questions and synthesize insights across open tabs using **Gemini**, **OpenAI**, **Ollama** (local), or the built-in local synthesizer fallback.
-- **Floating Omnibar & Sidebar** — Streamlined navigation with sidebar tabs, bookmarks bar, tab customization, and tab context menus.
+- **Cross-Tab AI Chat** — Talk with open tabs and PDFs using **15 LLM providers** (Gemini, OpenAI, Claude, Grok, DeepSeek, Groq, Ollama, LM Studio, custom OpenAI-compatible endpoints, or the built-in local fallback), with fast off-topic replies and local API key storage.
+- **Floating Omnibar & Sidebar** — Drag-and-drop tab reordering, smart child-tab placement, custom uploaded tab icons, customizable quick-launch shortcuts, bookmarks bar & manager, and browser-wide selection Copy / Web search.
 - **Ad & Tracker Shields** — Native Rust request filtering powered by [`adblock`](https://crates.io/crates/adblock).
-- **PDF Studio** — Built-in PDF viewing and editing tools powered by `pdfjs-dist` and `pdf-lib`.
-- **Everyday Productivity** — Website notes, find in page, QR code sharing, downloads manager, extensions support, per-site preferences, and media Now Playing controls.
+- **PDF Studio** — Continuous scroll, text selection, native downloads, fixed Find, Two-Page Spread, Fullscreen with pin/unpin 4-side docked toolbar, page reordering, pinch zoom, and full-document OCR (`pdfjs-dist` & `pdf-lib`).
+- **Everyday Productivity** — Resumable large downloads with 2-decimal progress, ETA & background tab survival, website notes, QR code sharing, extensions support, per-site preferences, and media Now Playing controls.
 - **Lightweight Packaging** — Small native Windows installer and portable bundle with no Electron runtime bloat.
 
 ---
