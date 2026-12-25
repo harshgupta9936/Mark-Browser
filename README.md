@@ -48,7 +48,7 @@ Always grab the newest version from **[Releases (Latest)](https://github.com/har
 ## Screenshots
 
 <p align="center">
-  <img src="docs/screenshots/homepage.png" alt="Mark Browser Home Page" width="900" />
+  <img src="docs/screenshots/homepage.jpg" alt="Mark Browser Home Page" width="900" />
   <br />
   <sub><em>Clean New Tab home page with Midnight Obsidian glow and Quick-Launch shortcuts</em></sub>
 </p>
