@@ -130,6 +130,8 @@ pub struct DownloadItemRecord {
     pub completed_at: Option<u64>,
     #[serde(rename = "fileExists")]
     pub file_exists: bool,
+    #[serde(rename = "canResume", default)]
+    pub can_resume: bool,
 }
 
 pub fn now_millis() -> u64 {
@@ -165,6 +167,17 @@ pub fn load_history() -> Vec<DownloadItemRecord> {
     };
     for item in &mut list {
         item.file_exists = !item.save_path.is_empty() && Path::new(&item.save_path).exists();
+        if item.state == "interrupted" && item.url.starts_with("http") {
+            if let Some((_, partial_len)) = find_partial_download_file(&item.save_path) {
+                item.can_resume = true;
+                item.received_bytes = partial_len;
+                item.file_exists = false;
+            } else {
+                item.can_resume = false;
+            }
+        } else {
+            item.can_resume = false;
+        }
     }
     list
 }
@@ -447,6 +460,7 @@ pub fn save_bytes_download(
         start_time: now,
         completed_at: Some(now),
         file_exists: true,
+        can_resume: false,
     }))
 }
 
@@ -563,6 +577,48 @@ pub fn resolve_safe_download_path(
     make_candidate(Some(now_millis() as usize))
 }
 
+pub fn find_partial_download_file(save_path: &str) -> Option<(PathBuf, i64)> {
+    let trimmed = save_path.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let path = PathBuf::from(trimmed);
+    if let Ok(meta) = fs::metadata(&path) {
+        if meta.is_file() && meta.len() > 0 {
+            return Some((path, meta.len() as i64));
+        }
+    }
+    let cr_str = if trimmed.to_ascii_lowercase().ends_with(".crdownload") {
+        trimmed.to_string()
+    } else {
+        format!("{}.crdownload", trimmed)
+    };
+    let cr_path = PathBuf::from(cr_str);
+    if let Ok(meta) = fs::metadata(&cr_path) {
+        if meta.is_file() && meta.len() > 0 {
+            return Some((cr_path, meta.len() as i64));
+        }
+    }
+    None
+}
+
+/// Locates an existing partial file (including WebView2 `.crdownload`) and, when possible,
+/// promotes `.crdownload` to its final path so resuming continues seamlessly into the target file.
+pub fn prepare_resume_target(save_path: &str) -> Option<(PathBuf, i64)> {
+    let (partial_path, len) = find_partial_download_file(save_path)?;
+    let partial_str = partial_path.to_string_lossy().to_string();
+    if partial_str.to_ascii_lowercase().ends_with(".crdownload") {
+        let stripped = &partial_str[..partial_str.len() - ".crdownload".len()];
+        if !stripped.is_empty() {
+            let target = PathBuf::from(stripped);
+            if !target.exists() && fs::rename(&partial_path, &target).is_ok() {
+                return Some((target, len));
+            }
+        }
+    }
+    Some((partial_path, len))
+}
+
 pub fn erase_partial_download_files(save_path: &str) {
     if save_path.trim().is_empty() {
         return;
@@ -622,6 +678,8 @@ pub fn start_direct_download<FProgress, FDone>(
     id: String,
     url: String,
     override_path: Option<PathBuf>,
+    resume_offset: i64,
+    known_total_bytes: i64,
     cancel_flag: Arc<AtomicBool>,
     pause_flag: Arc<AtomicBool>,
     on_progress: FProgress,
@@ -638,6 +696,7 @@ pub fn start_direct_download<FProgress, FDone>(
         const STABLE_BYTES_TO_RESET_RETRY: i64 = 256 * 1024;
 
         let start_ms = now_millis();
+        let is_resuming_initial = resume_offset > 0 && override_path.is_some();
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(Duration::from_secs(20))
             .timeout_read(Duration::from_secs(90))
@@ -664,9 +723,64 @@ pub fn start_direct_download<FProgress, FDone>(
             total_str.parse::<i64>().ok().filter(|&v| v > 0)
         };
 
-        let initial_resp = match make_request(0) {
+        let first_offset = if is_resuming_initial { resume_offset } else { 0 };
+        let mut initial_resp_res = make_request(first_offset);
+        let mut resume_already_done = false;
+        let mut started_from_offset = first_offset;
+
+        // Handle HTTP 416 Range Not Satisfiable (either already complete or stale range)
+        if is_resuming_initial {
+            if let Err(ureq::Error::Status(416, ref err_resp)) = initial_resp_res {
+                if let Some(cr_total) = parse_content_range_total(err_resp) {
+                    if resume_offset >= cr_total {
+                        resume_already_done = true;
+                    }
+                }
+                if !resume_already_done {
+                    eprintln!("[Mark Downloads] HTTP 416 resuming {} at {}; retrying from byte 0", url, resume_offset);
+                    started_from_offset = 0;
+                    initial_resp_res = make_request(0);
+                }
+            }
+        }
+
+        if resume_already_done {
+            let save_path = override_path.unwrap();
+            let save_path_str = save_path.to_string_lossy().to_string();
+            let file_name = save_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("download")
+                .to_string();
+            let final_size = fs::metadata(&save_path)
+                .map(|m| m.len() as i64)
+                .unwrap_or(resume_offset);
+            release_download_path(&save_path_str);
+            on_done(DownloadItemRecord {
+                id,
+                file_name,
+                received_bytes: final_size,
+                total_bytes: final_size.max(known_total_bytes),
+                state: "completed".to_string(),
+                is_paused: false,
+                speed: 0.0,
+                save_path: save_path_str,
+                url,
+                start_time: start_ms,
+                completed_at: Some(now_millis()),
+                file_exists: true,
+                can_resume: false,
+            });
+            return;
+        }
+
+        let initial_resp = match initial_resp_res {
             Ok(r) => r,
             Err(e) => {
+                let saved_partial_path = override_path
+                    .as_ref()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_default();
                 if let Some(ref p) = override_path {
                     release_download_path(&p.to_string_lossy());
                 }
@@ -675,7 +789,7 @@ pub fn start_direct_download<FProgress, FDone>(
                         id,
                         file_name: "download".to_string(),
                         received_bytes: 0,
-                        total_bytes: 0,
+                        total_bytes: known_total_bytes,
                         state: "cancelled".to_string(),
                         is_paused: false,
                         speed: 0.0,
@@ -684,6 +798,32 @@ pub fn start_direct_download<FProgress, FDone>(
                         start_time: start_ms,
                         completed_at: Some(now_millis()),
                         file_exists: false,
+                        can_resume: false,
+                    });
+                    return;
+                }
+                if is_resuming_initial {
+                    let fname = Path::new(&saved_partial_path)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("download")
+                        .to_string();
+                    let still_has_partial = find_partial_download_file(&saved_partial_path).is_some();
+                    eprintln!("[Mark Downloads] Resume download failed ({}): {}", url, e);
+                    on_done(DownloadItemRecord {
+                        id,
+                        file_name: fname,
+                        received_bytes: resume_offset,
+                        total_bytes: known_total_bytes,
+                        state: "interrupted".to_string(),
+                        is_paused: false,
+                        speed: 0.0,
+                        save_path: saved_partial_path,
+                        url,
+                        start_time: start_ms,
+                        completed_at: Some(now_millis()),
+                        file_exists: false,
+                        can_resume: still_has_partial,
                     });
                     return;
                 }
@@ -709,6 +849,7 @@ pub fn start_direct_download<FProgress, FDone>(
                     start_time: start_ms,
                     completed_at: Some(now_millis()),
                     file_exists: false,
+                    can_resume: false,
                 });
                 return;
             }
@@ -731,22 +872,38 @@ pub fn start_direct_download<FProgress, FDone>(
                 start_time: start_ms,
                 completed_at: Some(now_millis()),
                 file_exists: false,
+                can_resume: false,
             });
             return;
         }
 
+        let initial_status = initial_resp.status();
+        let resumed_accepted = started_from_offset > 0 && initial_status == 206;
         let content_disp = initial_resp.header("Content-Disposition").unwrap_or("").to_string();
         let mime = initial_resp.header("Content-Type").unwrap_or("").to_string();
-        let mut total_bytes: i64 = initial_resp
-            .header("Content-Length")
-            .and_then(|v| v.parse::<i64>().ok())
-            .unwrap_or(0)
-            .max(0);
-        if total_bytes == 0 {
-            if let Some(cr_total) = parse_content_range_total(&initial_resp) {
-                total_bytes = cr_total;
+        let mut total_bytes: i64 = if resumed_accepted {
+            parse_content_range_total(&initial_resp)
+                .or_else(|| {
+                    initial_resp
+                        .header("Content-Length")
+                        .and_then(|v| v.parse::<i64>().ok())
+                        .filter(|&cl| cl > 0)
+                        .map(|cl| started_from_offset + cl)
+                })
+                .unwrap_or(known_total_bytes)
+                .max(0)
+        } else {
+            let cl = initial_resp
+                .header("Content-Length")
+                .and_then(|v| v.parse::<i64>().ok())
+                .unwrap_or(0)
+                .max(0);
+            if cl > 0 {
+                cl
+            } else {
+                parse_content_range_total(&initial_resp).unwrap_or(known_total_bytes)
             }
-        }
+        };
 
         let save_path = match override_path {
             Some(chosen) => chosen,
@@ -759,15 +916,31 @@ pub fn start_direct_download<FProgress, FDone>(
             .to_string();
         let save_path_str = save_path.to_string_lossy().to_string();
 
-        let mut out_file = match fs::File::create(&save_path) {
+        let mut received: i64 = if resumed_accepted { started_from_offset } else { 0 };
+        let open_res = if resumed_accepted {
+            fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(&save_path)
+                .and_then(|mut f| {
+                    f.seek(SeekFrom::Start(received as u64))?;
+                    Ok(f)
+                })
+        } else {
+            fs::File::create(&save_path)
+        };
+
+        let mut out_file = match open_res {
             Ok(f) => f,
             Err(e) => {
                 release_download_path(&save_path_str);
-                eprintln!("[Mark Downloads] Failed to create file {:?}: {}", save_path, e);
+                eprintln!("[Mark Downloads] Failed to open file {:?}: {}", save_path, e);
+                let still_has_partial = find_partial_download_file(&save_path_str).is_some();
                 on_done(DownloadItemRecord {
                     id,
                     file_name,
-                    received_bytes: 0,
+                    received_bytes: received,
                     total_bytes,
                     state: "interrupted".to_string(),
                     is_paused: false,
@@ -777,6 +950,7 @@ pub fn start_direct_download<FProgress, FDone>(
                     start_time: start_ms,
                     completed_at: Some(now_millis()),
                     file_exists: false,
+                    can_resume: still_has_partial,
                 });
                 return;
             }
@@ -785,7 +959,7 @@ pub fn start_direct_download<FProgress, FDone>(
         on_progress(DownloadItemRecord {
             id: id.clone(),
             file_name: file_name.clone(),
-            received_bytes: 0,
+            received_bytes: received,
             total_bytes,
             state: "progressing".to_string(),
             is_paused: false,
@@ -795,11 +969,11 @@ pub fn start_direct_download<FProgress, FDone>(
             start_time: start_ms,
             completed_at: None,
             file_exists: false,
+            can_resume: false,
         });
 
         let mut reader = initial_resp.into_reader();
         let mut buf = vec![0u8; 256 * 1024];
-        let mut received: i64 = 0;
         let mut retries: u32 = 0;
         let mut bytes_since_reconnect: i64 = 0;
         let mut speed_window_start = Instant::now();
@@ -907,6 +1081,7 @@ pub fn start_direct_download<FProgress, FDone>(
                     start_time: start_ms,
                     completed_at: Some(now_millis()),
                     file_exists: false,
+                    can_resume: false,
                 });
                 return;
             }
@@ -927,6 +1102,7 @@ pub fn start_direct_download<FProgress, FDone>(
                     start_time: start_ms,
                     completed_at: None,
                     file_exists: false,
+                    can_resume: false,
                 });
                 while pause_flag.load(Ordering::Relaxed) && !cancel_flag.load(Ordering::Relaxed) {
                     std::thread::sleep(Duration::from_millis(120));
@@ -1014,6 +1190,7 @@ pub fn start_direct_download<FProgress, FDone>(
                             start_time: start_ms,
                             completed_at: None,
                             file_exists: false,
+                            can_resume: false,
                         });
                     }
                 }
@@ -1046,6 +1223,7 @@ pub fn start_direct_download<FProgress, FDone>(
 
         if let Some(err) = interrupted_err {
             eprintln!("[Mark Downloads] Download interrupted ({}): {}", file_name, err);
+            let can_resume = url.starts_with("http") && find_partial_download_file(&save_path_str).is_some();
             on_done(DownloadItemRecord {
                 id,
                 file_name,
@@ -1059,6 +1237,7 @@ pub fn start_direct_download<FProgress, FDone>(
                 start_time: start_ms,
                 completed_at: Some(now_millis()),
                 file_exists: false,
+                can_resume,
             });
         } else {
             on_done(DownloadItemRecord {
@@ -1074,6 +1253,7 @@ pub fn start_direct_download<FProgress, FDone>(
                 start_time: start_ms,
                 completed_at: Some(now_millis()),
                 file_exists: true,
+                can_resume: false,
             });
         }
     });

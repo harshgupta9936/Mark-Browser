@@ -126,6 +126,11 @@ export const DownloadsManagerContent: React.FC<DownloadsManagerContentProps> = (
 
     const unsubProgress = window.electronAPI.onDownloadProgress?.((progressItem) => {
       recordByteProgress([progressItem]);
+      setDownloadHistory((prev) =>
+        prev.some((d) => d.id === progressItem.id)
+          ? prev.filter((d) => d.id !== progressItem.id)
+          : prev
+      );
       setActiveDownloads((prev) => {
         const index = prev.findIndex((d) => d.id === progressItem.id);
         if (index >= 0) {
@@ -168,6 +173,21 @@ export const DownloadsManagerContent: React.FC<DownloadsManagerContentProps> = (
   const handleCancel = async (id: string) => {
     lastByteProgressRef.current.delete(id);
     await window.electronAPI?.cancelDownload?.(id);
+  };
+
+  const handleResumeHistory = async (item: DownloadItemInfo, forceRestart = false) => {
+    const api = window.markAPI || window.electronAPI;
+    if (api?.resumeHistoryDownload) {
+      lastByteProgressRef.current.set(item.id, {
+        bytes: forceRestart ? 0 : item.receivedBytes,
+        timestamp: Date.now()
+      });
+      setNowTick(Date.now());
+      await api.resumeHistoryDownload(item.id, forceRestart);
+      return;
+    }
+    await api?.startDownload?.(item.url);
+    await handleRemoveHistoryItem(item.id);
   };
 
   const handleOpenFile = async (savePath: string) => {
@@ -550,14 +570,20 @@ export const DownloadsManagerContent: React.FC<DownloadsManagerContentProps> = (
                             >
                               {item.fileName}
                             </h3>
-                            <div className="flex items-center space-x-2 text-[10px] text-stone-500 mt-0.5">
-                              <span>{formatBytes(item.totalBytes || item.receivedBytes)}</span>
+                            <div className="flex items-center space-x-2 text-[10px] text-stone-500 mt-0.5 tabular-nums">
+                              <span>
+                                {!isComplete && item.canResume && item.receivedBytes > 0
+                                  ? `${formatBytes(item.receivedBytes)}${item.totalBytes > 0 ? ` / ${formatBytes(item.totalBytes)}` : ''}`
+                                  : formatBytes(item.totalBytes || item.receivedBytes)}
+                              </span>
                               <span>•</span>
                               <span>{formatTime(item.completedAt || item.startTime)}</span>
                               {!isComplete ? (
                                 <>
                                   <span>•</span>
-                                  <span className="text-rose-400/80 capitalize">{item.state}</span>
+                                  <span className={item.canResume ? 'text-amber-400/90' : 'text-rose-400/80 capitalize'}>
+                                    {item.canResume ? 'Interrupted (resumable)' : item.state}
+                                  </span>
                                 </>
                               ) : !exists && (
                                 <>
@@ -571,18 +597,34 @@ export const DownloadsManagerContent: React.FC<DownloadsManagerContentProps> = (
 
                         <div className="flex items-center space-x-1.5 flex-shrink-0">
                           {!isComplete && item.url && /^https?:\/\//i.test(item.url) && (
-                            <button
-                              onClick={async () => {
-                                const api = window.markAPI || window.electronAPI;
-                                await api?.startDownload?.(item.url);
-                                await handleRemoveHistoryItem(item.id);
-                              }}
-                              className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 hover:text-amber-200 border border-amber-500/30 text-xs font-medium transition-colors flex items-center space-x-1 cursor-pointer"
-                              title="Retry download"
-                            >
-                              <RotateCcw className="h-3.5 w-3.5" />
-                              <span>Retry</span>
-                            </button>
+                            item.canResume ? (
+                              <>
+                                <button
+                                  onClick={() => handleResumeHistory(item, false)}
+                                  className="px-2.5 py-1.5 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 text-emerald-300 hover:text-emerald-200 border border-emerald-500/30 text-xs font-medium transition-colors flex items-center space-x-1 cursor-pointer"
+                                  title="Resume from saved progress (restarts from 0 if the server doesn't support resuming)"
+                                >
+                                  <Play className="h-3.5 w-3.5" />
+                                  <span>Resume</span>
+                                </button>
+                                <button
+                                  onClick={() => handleResumeHistory(item, true)}
+                                  className="p-1.5 rounded-lg hover:bg-amber-500/15 text-stone-400 hover:text-amber-300 border border-transparent hover:border-amber-500/30 transition-colors cursor-pointer"
+                                  title="Restart download from scratch"
+                                >
+                                  <RotateCcw className="h-3.5 w-3.5" />
+                                </button>
+                              </>
+                            ) : (
+                              <button
+                                onClick={() => handleResumeHistory(item, false)}
+                                className="px-2.5 py-1.5 rounded-lg bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 hover:text-amber-200 border border-amber-500/30 text-xs font-medium transition-colors flex items-center space-x-1 cursor-pointer"
+                                title="Retry download (resumes automatically if partial data is found)"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                                <span>Retry</span>
+                              </button>
+                            )
                           )}
 
                           {exists && (

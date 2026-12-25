@@ -209,6 +209,7 @@ enum UserEvent {
     SearchSelection { text: String },
     PauseDownload { id: String },
     ResumeDownload { id: String },
+    ResumeHistoryDownload { id: String, force_restart: bool },
     CancelDownload { id: String },
     CloseTabFromPage { tab_id: String },
     OpenDownloadedFile { path: String },
@@ -267,6 +268,8 @@ struct IpcMessage {
     ext_id: Option<String>,
     #[serde(default)]
     enable: Option<bool>,
+    #[serde(default, rename = "forceRestart")]
+    force_restart: Option<bool>,
     #[serde(default)]
     option: Option<String>,
     #[serde(default)]
@@ -1453,6 +1456,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         let _ = ipc_proxy.send_event(UserEvent::ResumeDownload { id });
                     }
                 }
+                "ResumeHistoryDownload" => {
+                    if let Some(id) = msg.id {
+                        let force_restart = msg.force_restart.unwrap_or(false);
+                        let _ = ipc_proxy.send_event(UserEvent::ResumeHistoryDownload { id, force_restart });
+                    }
+                }
                 "CancelDownload" => {
                     if let Some(id) = msg.id {
                         let _ = ipc_proxy.send_event(UserEvent::CancelDownload { id });
@@ -1975,6 +1984,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 },
                 resumeDownload: async (id) => {
                     window.ipc.postMessage(JSON.stringify({ action: 'ResumeDownload', id }));
+                    return true;
+                },
+                resumeHistoryDownload: async (id, forceRestart = false) => {
+                    window.ipc.postMessage(JSON.stringify({ action: 'ResumeHistoryDownload', id, forceRestart: !!forceRestart }));
                     return true;
                 },
                 cancelDownload: async (id) => {
@@ -3697,6 +3710,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             start_time: downloads::now_millis(),
                             completed_at: None,
                             file_exists: false,
+                            can_resume: false,
                         };
 
                         dl_ops_for_tab.borrow_mut().insert(dl_id.clone(), op.clone());
@@ -6251,6 +6265,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             start_time: downloads::now_millis(),
                             completed_at: Some(downloads::now_millis()),
                             file_exists: true,
+                            can_resume: false,
                         };
                         download_history.insert(0, rec.clone());
                         if !is_incognito {
@@ -7035,6 +7050,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         .map(|r| {
                             let mut copy = r.clone();
                             copy.file_exists = !copy.save_path.is_empty() && Path::new(&copy.save_path).exists();
+                            if copy.state == "interrupted" && copy.url.starts_with("http") {
+                                if let Some((_, partial_len)) = downloads::find_partial_download_file(&copy.save_path) {
+                                    copy.can_resume = true;
+                                    copy.received_bytes = partial_len;
+                                    copy.file_exists = false;
+                                } else {
+                                    copy.can_resume = false;
+                                }
+                            } else {
+                                copy.can_resume = false;
+                            }
                             copy
                         })
                         .collect();
@@ -7174,6 +7200,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             start_time: downloads::now_millis(),
                             completed_at: None,
                             file_exists: false,
+                            can_resume: false,
                         };
                         active_downloads.insert(
                             id.clone(),
@@ -7198,6 +7225,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             id,
                             clean_url,
                             override_path,
+                            0,
+                            0,
                             cancel_flag,
                             pause_flag,
                             move |rec| {
@@ -7208,6 +7237,91 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             },
                         );
                     }
+                }
+                UserEvent::ResumeHistoryDownload { id, force_restart } => {
+                    let Some(idx) = download_history.iter().position(|h| h.id == id) else {
+                        return;
+                    };
+                    let hist_item = download_history[idx].clone();
+                    let clean_url = hist_item.url.trim().to_string();
+                    if !(clean_url.starts_with("http://") || clean_url.starts_with("https://")) {
+                        return;
+                    }
+                    download_history.remove(idx);
+                    if !is_incognito {
+                        downloads::save_history(&download_history);
+                    }
+
+                    let (override_path, resume_offset, known_total, initial_name) = if force_restart {
+                        downloads::erase_partial_download_files(&hist_item.save_path);
+                        (None, 0i64, hist_item.total_bytes, hist_item.file_name.clone())
+                    } else if let Some((target_path, partial_len)) = downloads::prepare_resume_target(&hist_item.save_path) {
+                        downloads::reserve_download_path(&target_path);
+                        let fname = target_path
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(&hist_item.file_name)
+                            .to_string();
+                        (Some(target_path), partial_len, hist_item.total_bytes, fname)
+                    } else {
+                        (None, 0i64, hist_item.total_bytes, hist_item.file_name.clone())
+                    };
+
+                    let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let pause_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let initial_path_str = override_path
+                        .as_ref()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    let placeholder = downloads::DownloadItemRecord {
+                        id: hist_item.id.clone(),
+                        file_name: initial_name,
+                        received_bytes: resume_offset,
+                        total_bytes: known_total,
+                        state: "progressing".to_string(),
+                        is_paused: false,
+                        speed: 0.0,
+                        save_path: initial_path_str,
+                        url: clean_url.clone(),
+                        start_time: downloads::now_millis(),
+                        completed_at: None,
+                        file_exists: false,
+                        can_resume: false,
+                    };
+                    active_downloads.insert(
+                        hist_item.id.clone(),
+                        ActiveDownloadEntry {
+                            record: placeholder.clone(),
+                            webview_op: None,
+                            cancel_flag: Some(cancel_flag.clone()),
+                            pause_flag: Some(pause_flag.clone()),
+                            owner_tab_id: None,
+                        },
+                    );
+                    if let Ok(json) = serde_json::to_string(&placeholder) {
+                        let js = format!(
+                            "if (window.markAPI && window.markAPI.__onDownloadProgress) {{ window.markAPI.__onDownloadProgress({}); }}",
+                            json
+                        );
+                        let _ = ui_webview.evaluate_script(&js);
+                    }
+                    let proxy_prog = proxy.clone();
+                    let proxy_done = proxy.clone();
+                    downloads::start_direct_download(
+                        hist_item.id,
+                        clean_url,
+                        override_path,
+                        resume_offset,
+                        known_total,
+                        cancel_flag,
+                        pause_flag,
+                        move |rec| {
+                            let _ = proxy_prog.send_event(UserEvent::DirectDownloadProgress(rec));
+                        },
+                        move |rec| {
+                            let _ = proxy_done.send_event(UserEvent::DirectDownloadComplete(rec));
+                        },
+                    );
                 }
                 UserEvent::PauseDownload { id } => {
                     if let Some(entry) = active_downloads.get_mut(&id) {
@@ -7433,6 +7547,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                                 "interrupted".to_string()
                             };
                             rec.file_exists = is_done && !rec.save_path.is_empty() && Path::new(&rec.save_path).exists();
+                            if !is_done && !is_cancel && rec.url.starts_with("http") {
+                                if let Some((_, partial_len)) = downloads::find_partial_download_file(&rec.save_path) {
+                                    rec.can_resume = true;
+                                    rec.received_bytes = partial_len;
+                                } else {
+                                    rec.can_resume = false;
+                                }
+                            } else {
+                                rec.can_resume = false;
+                            }
                             download_history.retain(|h| h.id != rec.id);
                             download_history.insert(0, rec.clone());
                             if download_history.len() > 200 {
@@ -7472,9 +7596,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                         }
                     }
                 }
-                UserEvent::DirectDownloadComplete(rec) => {
+                UserEvent::DirectDownloadComplete(mut rec) => {
                     active_downloads.remove(&rec.id);
                     downloads::release_download_path(&rec.save_path);
+                    if rec.state == "interrupted" && rec.url.starts_with("http") {
+                        if let Some((_, partial_len)) = downloads::find_partial_download_file(&rec.save_path) {
+                            rec.can_resume = true;
+                            rec.received_bytes = partial_len;
+                            rec.file_exists = false;
+                        } else {
+                            rec.can_resume = false;
+                        }
+                    } else {
+                        rec.can_resume = false;
+                    }
                     download_history.retain(|h| h.id != rec.id);
                     download_history.insert(0, rec.clone());
                     if download_history.len() > 200 {

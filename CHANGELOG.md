@@ -27,6 +27,7 @@ All notable changes to Mark Browser are documented in this file.
   - Fixed **two-finger trackpad pinch zoom** on PDF Studio.
   - Full-document **OCR** text extraction across all pages with **Copy All** and **Save .txt**.
 - **Reliable large downloads**: automatic HTTP `Range` resume with exponential backoff (up to 15 retries), premature-EOF detection, and longer timeouts for huge files.
+- **Resume interrupted downloads from disk**: interrupted downloads with partial files (including `.crdownload` partials) now show a **Resume** button (plus a separate **Restart** button), promote `.crdownload` files to their target name, and send HTTP `Range` to continue from the exact saved byte — automatically falling back to byte 0 if the server doesn't support resuming.
 - **Background download survival**: closing a tab with an active download keeps its WebView alive silently until finished, and blank transient `Loading...` popup tabs created by download links auto-close automatically.
 
 ## [v1.0.0] - 2026-12-21

@@ -132,6 +132,7 @@ export interface DownloadItemInfo {
   startTime?: number;
   completedAt?: number;
   fileExists?: boolean;
+  canResume?: boolean;
 }
 
 export interface ExtensionItem {
@@ -297,6 +298,7 @@ declare global {
       ) => Promise<{ ok: boolean; base64Data?: string; fileName?: string; error?: string }>;
       pauseDownload?: (id: string) => Promise<boolean>;
       resumeDownload?: (id: string) => Promise<boolean>;
+      resumeHistoryDownload?: (id: string, forceRestart?: boolean) => Promise<boolean>;
       cancelDownload?: (id: string) => Promise<boolean>;
       openDownloadedFile?: (filePath: string) => Promise<string>;
       showDownloadedItemInFolder?: (filePath: string) => Promise<boolean>;
