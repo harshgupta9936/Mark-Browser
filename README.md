@@ -1,7 +1,7 @@
 <div align="center">
   <img src="src/assets/logo.png" alt="Mark Browser logo" width="120" />
   <h1>Mark Browser</h1>
-  <p>An AI-native desktop browser for Windows built with a Rust native shell (WebView2 / Chromium) and a React + TypeScript interface.</p>
+  <p>A fast, clean, and lightweight desktop browser for Windows — built with smart sidebar tabs, a full PDF Studio, resumable downloads, built-in ad blocking, and optional AI chat.</p>
 
   <p>
     <a href="https://github.com/harshgupta9936/Mark-Browser/releases/latest">
@@ -11,7 +11,7 @@
       <img src="https://img.shields.io/github/downloads/harshgupta9936/Mark-Browser/total?color=16a34a" alt="Downloads" />
     </a>
     <a href="https://github.com/harshgupta9936/Mark-Browser/actions/workflows/ci.yml">
-      <img src="https://github.com/harshgupta9936/Mark-Browser/actions/workflows/ci.yml/badge.svg" alt="CI" />
+      <img src="https://img.shields.io/github/actions/workflow/status/harshgupta9936/Mark-Browser/ci.yml?branch=main&label=CI" alt="CI" />
     </a>
     <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-0078D6" alt="Platform: Windows 10/11" />
     <a href="LICENSE">
@@ -34,25 +34,64 @@
 
 ## Downloads
 
-Always grab the newest build from **[Releases (Latest)](https://github.com/harshgupta9936/Mark-Browser/releases/latest)**:
+Always grab the newest version from **[Releases (Latest)](https://github.com/harshgupta9936/Mark-Browser/releases/latest)**:
 
 | Package | File | Description |
 | :--- | :--- | :--- |
-| **Installer** *(recommended)* | [`MarkBrowserSetup.exe`](https://github.com/harshgupta9936/Mark-Browser/releases/latest/download/MarkBrowserSetup.exe) | Installs to `%LOCALAPPDATA%\Programs\Mark Browser` with Desktop & Start Menu shortcuts. |
-| **Portable** | [`MarkBrowserPayload.zip`](https://github.com/harshgupta9936/Mark-Browser/releases/latest/download/MarkBrowserPayload.zip) | Extract and run `MarkBrowser.exe` — no installation required. |
+| **Installer** *(recommended)* | [`MarkBrowserSetup.exe`](https://github.com/harshgupta9936/Mark-Browser/releases/latest/download/MarkBrowserSetup.exe) | Installs cleanly for your user account with Desktop & Start Menu shortcuts. Upgrades preserve your profile and settings. |
+| **Portable** | [`MarkBrowserPayload.zip`](https://github.com/harshgupta9936/Mark-Browser/releases/latest/download/MarkBrowserPayload.zip) | Extract anywhere and run `MarkBrowser.exe` — no installation needed. |
 
-> **Requirement:** Windows 10 or 11 with the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (pre-installed on most systems).
+> **Requirement:** Windows 10 or 11 with the [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/) (already pre-installed on most Windows PCs).
 
 ---
 
 ## Features
 
-- **Cross-Tab AI Chat** — Talk with open tabs and PDFs using **15 LLM providers** (Gemini, OpenAI, Claude, Grok, DeepSeek, Groq, Ollama, LM Studio, custom OpenAI-compatible endpoints, or the built-in local fallback), with fast off-topic replies and local API key storage.
-- **Floating Omnibar & Sidebar** — Drag-and-drop tab reordering, smart child-tab placement, custom uploaded tab icons, customizable quick-launch shortcuts, bookmarks bar & manager, and browser-wide selection Copy / Web search.
-- **Ad & Tracker Shields** — Native Rust request filtering powered by [`adblock`](https://crates.io/crates/adblock).
-- **PDF Studio** — Continuous scroll, text selection, native downloads, fixed Find, Two-Page Spread, Fullscreen with pin/unpin 4-side docked toolbar, page reordering, pinch zoom, and full-document OCR (`pdfjs-dist` & `pdf-lib`).
-- **Everyday Productivity** — Resumable large downloads with 2-decimal progress, ETA & background tab survival, website notes, QR code sharing, extensions support, per-site preferences, and media Now Playing controls.
-- **Lightweight Packaging** — Small native Windows installer and portable bundle with no Electron runtime bloat.
+1. **Fast & Lightweight Native Shell**  
+   Powered by Rust and Windows WebView2 instead of heavy Electron bundles — small installer, fast startup, and smooth everyday browsing.
+
+2. **Smart Sidebar & Tab Management**  
+   Organize tabs in a clean side panel. Drag and drop to reorder pinned or regular tabs, upload your own custom icons, and automatically keep new tabs grouped right next to the tab you opened them from.
+
+3. **Built-in Ad & Tracker Blocker**  
+   Native request filtering powered by [`adblock`](https://crates.io/crates/adblock) blocks intrusive ads and trackers automatically so sites load faster and cleaner.
+
+4. **Full-Featured PDF Studio**  
+   Open local files, `blob:` PDFs, and online PDF links right inside Mark Browser:
+   - Smooth continuous scrolling across all pages with lazy loading
+   - Easy text selection, copying, and fixed **Find in PDF** (`Ctrl+F`)
+   - Two-page book view and true fullscreen mode
+   - Pin or unpin the fullscreen toolbar (auto-hides like the Windows taskbar) and dock it to any side (top, bottom, left, or right)
+   - Click-to-jump **Pages** view with drag-and-drop page reordering and export
+   - Two-finger trackpad pinch-to-zoom, direct native downloads, and full-document text extraction (**OCR**)
+
+5. **Reliable, Resumable Downloads**  
+   Built to handle huge files without losing progress:
+   - Automatically retries dropped connections instead of stopping midway
+   - **Resume** interrupted downloads right from where they stopped (including `.crdownload` files) — or choose **Restart** to start fresh
+   - Closing a blank popup tab started by a download link won't kill your download
+   - High-precision progress with **2-decimal percentages** (`25.43%`), 2-decimal GB sizes, live ETA, and automatic **Reconnecting…** alerts when stalled
+   - Full **Downloads** page inside Settings synced live with the quick popup overlay
+
+6. **Bookmarks Bar & Manager**  
+   Turn the Bookmarks Bar on or off anytime from the menu, search/edit/reorder/remove bookmarks in one dedicated manager, and right-click any tab to instantly see whether it's already bookmarked (and remove it in one click).
+
+7. **Customizable Home Screen & Search Bar**  
+   Add, edit, reorder, or remove your Quick-Launch shortcuts right from Settings, with a sleek floating omnibar that includes a handy right-click **Paste** option (automatically disabled when the clipboard is empty).
+
+8. **Everyday Productivity Tools**  
+   - Right-click selected text anywhere (web pages, PDFs, or UI) to **Copy** or **Web search**
+   - Quick **Website Notes** tied to the sites you visit
+   - Share any page instantly with **QR Code** generation
+   - Control playing audio or video from the **Now Playing** popup
+   - Built-in **Find in Page** and per-site permissions popover
+   - Smooth, subtle animations across tabs, modals, and menus (respecting reduced-motion settings)
+
+9. **Extensions & Privacy Controls**  
+   Manage browser extensions, browse privately in incognito mode, and wipe history, cookies, cache, or download records whenever you want with **Clear Browsing Data**.
+
+10. **Talk with Tabs (Built-in AI Assistant)**  
+    Ask questions about your open tabs and full PDFs (even long papers right down to the references). Connect **15 popular AI providers** — including Google Gemini, OpenAI, Anthropic Claude, xAI Grok, DeepSeek, Groq, Mistral, Perplexity, OpenRouter, Together AI, Cohere, Ollama, LM Studio, or any custom OpenAI-compatible endpoint. API keys stay saved locally on your PC, you can test connections in one click, and off-topic questions skip re-reading your tabs for faster replies.
 
 ---
 
@@ -62,9 +101,9 @@ Always grab the newest build from **[Releases (Latest)](https://github.com/harsh
 
 - **Windows 10/11** with [Microsoft Edge WebView2 Runtime](https://developer.microsoft.com/en-us/microsoft-edge/webview2/)
 - **Node.js** & `npm`
-- **Rust & Cargo** (Windows GNU toolchain with `windres` / MinGW-w64 on `PATH` for embedding the application icon)
+- **Rust & Cargo** (Windows GNU toolchain with `windres` / MinGW-w64 on `PATH` for embedding the app icon)
 
-### Development
+### Run in Development
 
 ```powershell
 git clone https://github.com/harshgupta9936/Mark-Browser.git
@@ -73,17 +112,17 @@ npm install
 npm run dev
 ```
 
-This starts the Vite dev server and launches the native Rust desktop shell (`src-rust`).
+This starts the Vite frontend dev server and launches the native Rust desktop shell (`src-rust`).
 
-### Production Build & Packaging
+### Build & Package Installer
 
-To build the frontend (`dist/`), compile the Rust core (`src-rust/`), create the portable zip, and build `release/MarkBrowserSetup.exe`:
+To build the frontend, compile the Rust core, create the portable zip, and build `release/MarkBrowserSetup.exe`:
 
 ```powershell
 npm run package
 ```
 
-### Frontend Type-Check & Build
+### Type-Check & Frontend Build
 
 ```powershell
 npx tsc --noEmit
@@ -96,7 +135,7 @@ npm run build
 
 ```text
 Mark Browser/
-├── src/                 # React, TypeScript, and Tailwind CSS frontend
+├── src/                 # React, TypeScript, and Tailwind CSS interface
 ├── src-rust/            # Native Rust desktop shell (wry, tao, webview2-com, adblock)
 ├── src-installer/       # Windows setup installer (embeds release payload)
 ├── scripts/             # Dev launcher and Windows packaging scripts
@@ -111,11 +150,11 @@ Mark Browser/
 
 ## Contributing
 
-Contributions, bug reports, and feature ideas are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md) and feel free to open an [issue](https://github.com/harshgupta9936/Mark-Browser/issues).
+Bug reports, feature ideas, and pull requests are welcome! Check [CONTRIBUTING.md](CONTRIBUTING.md) or open an [issue](https://github.com/harshgupta9936/Mark-Browser/issues).
 
 ## Changelog
 
-See [CHANGELOG.md](CHANGELOG.md) for version history and the [Releases](https://github.com/harshgupta9936/Mark-Browser/releases) page for binaries.
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each release, and visit **[Releases](https://github.com/harshgupta9936/Mark-Browser/releases)** to download builds.
 
 ## License
 
